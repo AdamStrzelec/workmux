@@ -7,8 +7,8 @@ Dokument opisuje lokalne zmiany w plikach konfiguracyjnych poza repozytorium `wo
 1. Zainstaluj `workmux` z brancha `adam` i uruchom `workmux setup` (rejestruje bazowe hooki dla wykrytych agentów).
 2. Zaktualizuj 5 plików opisanych poniżej:
    - `~/.config/workmux/config.yaml` — żółty trójkąt dla statusu `waiting`
-   - `~/.tmux.conf` — skróty nawigacji po agentach w sidebarze (`M-Up`/`M-Down`, `M-j`/`M-k`, `M-s`)
-   - `~/.config/kitty/kitty.conf` — mapowanie `Cmd+s` na `alt+s` (macOS / Kitty)
+   - `~/.tmux.conf` — skróty nawigacji i przełączania sidebara (`M-Up`/`M-Down`, `M-j`/`M-k`, `M-s`, `M-S`)
+   - `~/.config/kitty/kitty.conf` — mapowanie `Cmd+s` / `Cmd+Shift+s` na `alt+s` / `alt+shift+s` (macOS / Kitty)
    - `~/.claude/settings.json` — natychmiastowy hook `PermissionRequest` → `waiting`
    - `~/.gemini/config/hooks.json` — obejście `waiting` dla `agy` (`PreToolUse`/`PostToolUse`)
 3. Przeładuj konfigurację (sekcja [Przeładowanie i weryfikacja](#przeładowanie-i-weryfikacja)).
@@ -46,6 +46,7 @@ Plik: `~/.tmux.conf` (sekcja **po** załadowaniu `common.conf`, żeby nadpisać 
 | `Cmd + ↓` / `Cmd + ↑` | `Alt + ↓` / `Alt + ↑` | Zawsze przełącza na kolejnego / poprzedniego agenta w sidebarze (`workmux sidebar next` / `prev`). Gdy sidebar nie działa → fallback do paneli / Neovima. |
 | `Cmd + j` / `Cmd + k` | `Alt + j` / `Alt + k` | **Bezkolizyjne:** w Neovimie obsługuje splity (`smart-splits.nvim`), przy pionowym splicie przechodzi na panel niżej/wyżej, a na krawędzi okna (lub bez pionowego splitu) przełącza agentów w sidebarze. |
 | `Cmd + s` | `Alt + s` | Przełącza fokus między sidebarem (`{left}`) a ostatnim panelem terminala. |
+| `Cmd + Shift + s` | `Alt + Shift + s` | Włącza lub wyłącza sidebar (`workmux sidebar` — toggle). |
 | `Cmd + h` / `Cmd + ←` | `Alt + h` / `Alt + ←` | Omija sidebar po lewej stronie i przechodzi do poprzedniego okna. |
 
 ### Fragment do `~/.tmux.conf`
@@ -53,6 +54,7 @@ Plik: `~/.tmux.conf` (sekcja **po** załadowaniu `common.conf`, żeby nadpisać 
 ```tmux
 # Sidebar workmuxa: Alt+h/Alt+Left go omija (panel po lewej to sidebar = traktuj jak
 # krawędź i przejdź do poprzedniego taba). Alt+s = skok do sidebara i z powrotem.
+# Alt+Shift+s (w Kitty: Cmd+Shift+s) = włącz / wyłącz sidebar (toggle).
 # Alt+Up/Alt+Down (w Kitty: Cmd+Up/Cmd+Down) = zawsze poprzedni/następny agent w sidebarze.
 # Alt+j/Alt+k (w Kitty: Cmd+j/Cmd+k) = najpierw vim / pionowy split, na krawędzi agent z sidebara.
 %hidden IS_VIM="#{&&:#{@pane-is-vim},#{m:*vim,#{pane_current_command}}}"
@@ -62,7 +64,8 @@ bind -n M-j    if -F "$IS_VIM" { send-keys M-j } { if -F "#{&&:#{pane_at_bottom}
 bind -n M-k    if -F "$IS_VIM" { send-keys M-k } { if -F "#{&&:#{pane_at_top},#{!=:#{@workmux_sidebar_agents},}}" { run-shell -b 'TMUX_PANE="#{pane_id}" PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH" workmux sidebar prev' } { select-pane -U } }
 bind -n M-Down if -F "#{!=:#{@workmux_sidebar_agents},}" { run-shell -b 'TMUX_PANE="#{pane_id}" PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH" workmux sidebar next' } { if -F "#{&&:#{@pane-is-vim},#{m:*vim,#{pane_current_command}}}" { send-keys M-j } { select-pane -D } }
 bind -n M-Up   if -F "#{!=:#{@workmux_sidebar_agents},}" { run-shell -b 'TMUX_PANE="#{pane_id}" PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH" workmux sidebar prev' } { if -F "#{&&:#{@pane-is-vim},#{m:*vim,#{pane_current_command}}}" { send-keys M-k } { select-pane -U } }
-bind -n M-s if -F "#{==:#{@workmux_role},sidebar}" { last-pane } { select-pane -t "{left}" }
+bind -n M-s    if -F "#{==:#{@workmux_role},sidebar}" { last-pane } { select-pane -t "{left}" }
+bind -n M-S    run-shell -b 'TMUX_PANE="#{pane_id}" PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH" workmux sidebar'
 ```
 
 **Uwagi techniczne:**
@@ -89,7 +92,10 @@ map cmd+k        send_key alt+k
 map cmd+l        send_key alt+l
 
 # Cmd+s -> Alt+s (tmux M-s: toggle focus sidebar <-> terminal; zamiast cmd+b)
+# Cmd+Shift+s -> ESC+S (tmux M-S: włącz / wyłącz sidebar; send_text zamiast send_key,
+# bo send_key alt+shift+s wysyła CSI 115;4u zamiast \x1bS przy term=xterm-256color)
 map cmd+s        send_key alt+s
+map cmd+shift+s  send_text all \x1bS
 # map cmd+b        send_key alt+s
 ```
 
