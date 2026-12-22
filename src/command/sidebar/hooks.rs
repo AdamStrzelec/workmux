@@ -77,11 +77,19 @@ fn run_shell_hook(command: &str) -> String {
 /// multi-pane layouts, apply percentage widths, and clamp narrow windows.
 fn window_resized_hook_command(exe_arg: &str) -> String {
     let applied = super::SIDEBAR_APPLIED_SIZE_OPTION;
-    let left_size = format!("#{{?#{{!=:#{{{applied}}},}},#{{{applied}}},#{{@workmux_sidebar_width}}}}");
-    let top_size = format!("#{{?#{{!=:#{{{applied}}},}},#{{{applied}}},#{{@workmux_sidebar_height}}}}");
+    let min_sane_width = super::MIN_SANE_WIDTH;
+    // Prefer the global synced target size over the pane's last applied size so
+    // a window that was briefly clamped while narrow restores to the real target
+    // width when it grows back.
+    let left_size = format!(
+        "#{{?#{{!=:#{{@workmux_sidebar_width}},}},#{{@workmux_sidebar_width}},#{{{applied}}}}}"
+    );
+    let top_size = format!(
+        "#{{?#{{!=:#{{@workmux_sidebar_height}},}},#{{@workmux_sidebar_height}},#{{{applied}}}}}"
+    );
 
     let left_cond = format!(
-        "#{{&&:#{{!=:{left_size},}},#{{&&:#{{!=:#{{pane_width}},{left_size}}},#{{e|>:#{{window_width}},#{{e|+:{left_size},10}}}}}}}}"
+        "#{{&&:#{{!=:{left_size},}},#{{&&:#{{e|>=:{left_size},{min_sane_width}}},#{{&&:#{{!=:#{{pane_width}},{left_size}}},#{{e|>:#{{window_width}},#{{e|+:{left_size},10}}}}}}}}"
     );
     let top_cond = format!(
         "#{{&&:#{{!=:{top_size},}},#{{&&:#{{!=:#{{pane_height}},{top_size}}},#{{e|>:#{{window_height}},#{{e|+:{top_size},3}}}}}}}}"
@@ -162,6 +170,8 @@ mod tests {
         assert!(command.contains("run-shell -C -t \"{top-left}\""));
         assert!(command.contains("resize-pane -t #{pane_id} -x"));
         assert!(command.contains("resize-pane -t #{pane_id} -y"));
+        assert!(command.contains("#{?#{!=:#{@workmux_sidebar_width},},#{@workmux_sidebar_width},#{@workmux_sidebar_applied_size}}"));
+        assert!(command.contains("#{e|>=:"));
         assert!(command.contains("#{e|>:#{window_width},"));
         assert!(command.contains("#{e|>:#{window_height},"));
         assert!(command.ends_with(

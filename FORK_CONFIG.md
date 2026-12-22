@@ -29,9 +29,15 @@ theme: night-sorbet
 
 status_icons:
   waiting: "#[fg=#f9e2af,bold]#[fg=default,nobold]"
+
+# Opcjonalnie domyślny tryb wyświetlania sidebara: "agents" (domyślnie) lub "sessions" (wszystkie sesje tmux)
+# sidebar:
+#   mode: agents
 ```
 
 > Zakończenie `#[fg=default,nobold]` zapobiega rozlewaniu się koloru na dalszą część nazwy okna w pasku statusu tmuxa.
+>
+> **Tryby widoku sidebara (`agents` ↔ `sessions`):** będąc sfokusowanym w sidebarze (`Cmd+s`), naciśnij **`Tab`**, aby natychmiast przełączać między listą aktywnych agentów a listą wszystkich sesji tmux (również tych bez uruchomionego agenta, z liczbą okien i podsumowaniem statusów agentów). Dostępne też z CLI: `workmux sidebar mode [agents|sessions]`.
 
 ---
 

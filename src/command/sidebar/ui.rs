@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthChar;
 
+use crate::config::SidebarDisplayMode;
 use crate::git::GitStatus;
 use crate::multiplexer::{AgentPane, AgentStatus};
 use crate::tmux_style;
 use crate::ui::theme::ThemePalette;
 
 use super::app::{SidebarApp, SidebarFilterMode, SidebarLayoutMode, SidebarRow};
-use super::snapshot::group_label;
+use super::snapshot::{SidebarSession, group_label};
 use super::template::TokenId;
 use super::template::context::RowContext;
 use super::template::layout::{
@@ -454,7 +455,9 @@ pub(crate) fn format_rebase_spans(
 /// Render the sidebar UI.
 pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     let mut area = f.area();
-    if let Some(name) = &app.view_name {
+    if app.display_mode == SidebarDisplayMode::Agents
+        && let Some(name) = &app.view_name
+    {
         let scope = if app.filter_mode == SidebarFilterMode::Session {
             format!(
                 "[view: {name} + session: {}]",
@@ -476,7 +479,11 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     }
 
     if app.position == crate::config::SidebarPosition::Top {
-        render_horizontal_bar(f, app, area);
+        if app.display_mode == SidebarDisplayMode::Sessions {
+            render_horizontal_sessions(f, app, area);
+        } else {
+            render_horizontal_bar(f, app, area);
+        }
         render_help(f, app);
         render_exit_confirmation(f, app);
         return;
@@ -496,7 +503,9 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     let inner = render_template_error(f, app, inner);
 
     // A named view footer already includes the session filter.
-    let footer = if app.view_name.is_none() && app.filter_mode == SidebarFilterMode::Session {
+    let footer = if app.display_mode == SidebarDisplayMode::Sessions {
+        Some(sessions_footer_line(app, inner.width as usize))
+    } else if app.view_name.is_none() && app.filter_mode == SidebarFilterMode::Session {
         Some(filter_footer_line(app))
     } else if app.show_hint() {
         Some(hint_line(app, inner.width as usize))
@@ -513,9 +522,19 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     };
     app.list_area = list_area;
 
-    match app.layout_mode {
-        SidebarLayoutMode::Compact => render_compact_list(f, app, list_area),
-        SidebarLayoutMode::Tiles => render_tile_list(f, app, list_area),
+    match (app.display_mode, app.layout_mode) {
+        (SidebarDisplayMode::Sessions, SidebarLayoutMode::Compact) => {
+            render_session_compact_list(f, app, list_area);
+        }
+        (SidebarDisplayMode::Sessions, SidebarLayoutMode::Tiles) => {
+            render_session_tile_list(f, app, list_area);
+        }
+        (SidebarDisplayMode::Agents, SidebarLayoutMode::Compact) => {
+            render_compact_list(f, app, list_area);
+        }
+        (SidebarDisplayMode::Agents, SidebarLayoutMode::Tiles) => {
+            render_tile_list(f, app, list_area);
+        }
     }
 
     if let (Some(rect), Some(line)) = (filter_area, footer) {
@@ -530,6 +549,17 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
 /// on groups are listed while grouping is on, since that is the only time they
 /// have anything to act on.
 fn help_entries(app: &SidebarApp) -> Vec<(&'static str, &'static str)> {
+    if app.display_mode == SidebarDisplayMode::Sessions {
+        return vec![
+            ("j k", "move"),
+            ("g G", "first last"),
+            ("enter", "switch session"),
+            ("o", "switch session"),
+            ("tab", "agents view"),
+            ("v", "layout"),
+            ("q", "quit"),
+        ];
+    }
     let enter_label = match app.enter_action {
         crate::config::SidebarEnterAction::Focus => "focus pane",
         crate::config::SidebarEnterAction::Select => "show window",
@@ -548,6 +578,7 @@ fn help_entries(app: &SidebarApp) -> Vec<(&'static str, &'static str)> {
         ]);
     }
     entries.extend([
+        ("tab", "sessions view"),
         ("t", "grouping"),
         ("v", "layout"),
         ("f", "session filter"),
@@ -581,6 +612,16 @@ fn filter_footer_line(app: &SidebarApp) -> Line<'static> {
         .map(|s| format!("[session: {}]", s))
         .unwrap_or_else(|| "[session]".to_string());
     footer_line(app, label)
+}
+
+fn sessions_footer_line(app: &SidebarApp, width: usize) -> Line<'static> {
+    let full = "sessions · tab: agents";
+    let label = if display_width(full) <= width {
+        full
+    } else {
+        "sessions · tab"
+    };
+    footer_line(app, truncate_to_width(label, width))
 }
 
 /// One dim line offering the two keys worth knowing about: the one that groups
@@ -1203,6 +1244,7 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
             SidebarRow::Header { label, count } => {
                 ListItem::new(header_line(app, label, *count, width))
             }
+            SidebarRow::Session(_) => ListItem::new(Line::default()),
             SidebarRow::Rule { label } => ListItem::new(labeled_rule(app, label, width)),
             SidebarRow::StaleTail {
                 count, expanded, ..
@@ -1415,6 +1457,7 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         .map(|(row_idx, row)| {
             let idx = match row {
                 SidebarRow::Agent(idx) => *idx,
+                SidebarRow::Session(_) => return ListItem::new(Line::default()),
                 SidebarRow::Header { label, count } => {
                     // The labeled rule above a section already closes the
                     // group before it, so the header adds no divider of its own.
@@ -1682,7 +1725,7 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         let hidden: usize = app.rows[view.end..]
             .iter()
             .map(|row| match row {
-                SidebarRow::Agent(_) => 1,
+                SidebarRow::Agent(_) | SidebarRow::Session(_) => 1,
                 SidebarRow::StaleTail {
                     count,
                     expanded: false,
@@ -1700,6 +1743,435 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         f.render_widget(
             Line::from(Span::styled(text, Style::default().fg(app.palette.dimmed))),
             Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        );
+    }
+}
+
+fn session_leading_icon(app: &SidebarApp, session: &SidebarSession) -> (Vec<(String, Style)>, Style) {
+    let stale_only = session.all_agents_stale && app.dim_stale;
+    if session.status.is_some() || stale_only {
+        return status_icon_and_style(app, session.status, stale_only);
+    }
+    let style = Style::default().fg(app.palette.dimmed);
+    let glyph = if crate::nerdfont::is_enabled() {
+        "\u{f120}" // nf-fa-terminal
+    } else {
+        "·"
+    };
+    (vec![(glyph.to_string(), style)], style)
+}
+
+fn session_agent_status_spans(app: &SidebarApp, session: &SidebarSession) -> Vec<Span<'static>> {
+    let buckets = [
+        (session.waiting_count, Some(AgentStatus::Waiting), false),
+        (session.done_count, Some(AgentStatus::Done), false),
+        (session.working_count, Some(AgentStatus::Working), false),
+        (session.stale_count, None, true),
+    ];
+    let mut spans = Vec::new();
+    for (count, status, stale) in buckets {
+        if count == 0 {
+            continue;
+        }
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        let (icon_spans, base_style) = status_icon_and_style(app, status, stale);
+        for (text, style) in icon_spans {
+            spans.push(Span::styled(text, style));
+        }
+        if status_icon_overhang(status, stale) > 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(count.to_string(), base_style));
+    }
+    spans
+}
+
+fn compose_left_right_spans(
+    left_text: &str,
+    left_style: Style,
+    right_spans: Vec<Span<'static>>,
+    width: usize,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let right_width: usize = right_spans
+        .iter()
+        .map(|span| display_width(span.content.as_ref()))
+        .sum();
+
+    if right_width == 0 {
+        let mut out = vec![Span::styled(truncate_to_width(left_text, width), left_style)];
+        pad_spans_to_width(&mut out, width, None);
+        return out;
+    }
+
+    if right_width + 2 >= width {
+        let mut out = vec![Span::styled(truncate_to_width(left_text, width), left_style)];
+        pad_spans_to_width(&mut out, width, None);
+        return out;
+    }
+
+    let left_budget = width - right_width - 1;
+    let truncated_left = truncate_to_width(left_text, left_budget);
+    let left_cols = display_width(&truncated_left);
+    let gap = width.saturating_sub(left_cols + right_width);
+    let mut spans = Vec::with_capacity(right_spans.len() + 2);
+    spans.push(Span::styled(truncated_left, left_style));
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    spans.extend(right_spans);
+    spans
+}
+
+fn render_no_sessions(f: &mut Frame, app: &SidebarApp, area: Rect) {
+    let line = if app.has_loaded_snapshot {
+        Line::from(Span::styled(
+            "No tmux sessions",
+            Style::default().fg(app.palette.dimmed),
+        ))
+    } else {
+        no_agents_line(app)
+    }
+    .alignment(Alignment::Center);
+    let y = area.y + area.height / 2;
+    f.render_widget(line, Rect::new(area.x, y, area.width, 1));
+}
+
+fn render_session_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
+    if app.sessions.is_empty() {
+        render_no_sessions(f, app, area);
+        return;
+    }
+
+    let width = area.width as usize;
+    let selected_idx = app.selected_session_idx();
+    let items: Vec<ListItem> = app
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(idx, session)| {
+            let is_selected = selected_idx == Some(idx);
+            let is_stale_only = session.all_agents_stale && app.dim_stale;
+            let (icon_spans, _) = session_leading_icon(app, session);
+            let icon_cols: usize = icon_spans.iter().map(|(t, _)| display_width(t)).sum();
+            let icon_pad = if icon_cols < 2 {
+                " ".repeat(2 - icon_cols)
+            } else {
+                String::new()
+            };
+
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (text, style) in icon_spans {
+                spans.push(Span::styled(text, style));
+            }
+            if !icon_pad.is_empty() {
+                spans.push(Span::raw(icon_pad));
+            }
+            spans.push(Span::raw(" "));
+
+            let mut right_spans = session_agent_status_spans(app, session);
+            if !right_spans.is_empty() {
+                right_spans.push(Span::raw(" "));
+            }
+            right_spans.push(Span::styled(
+                format!("{}w", session.window_count),
+                Style::default().fg(app.palette.dimmed),
+            ));
+
+            let name_style = if is_stale_only {
+                Style::default().fg(app.palette.dimmed)
+            } else if app.host_session_idx == Some(idx) {
+                Style::default()
+                    .fg(app.palette.text)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.palette.text)
+            };
+
+            let body_width = width.saturating_sub(3);
+            spans.extend(compose_left_right_spans(
+                &session.name,
+                name_style,
+                right_spans,
+                body_width,
+            ));
+
+            if is_selected {
+                apply_selection_bg(&mut spans, app.palette.highlight_row_bg);
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let selected = app.viewport_selection().unwrap_or(0);
+    let height = area.height as usize;
+    *app.list_state.offset_mut() = compact_offset(app.list_state.offset(), selected, height);
+    app.list_area = area;
+
+    let list = List::new(items)
+        .scroll_padding(0)
+        .highlight_style(Style::default().bg(app.palette.highlight_row_bg));
+    render_list(f, app, list, area);
+}
+
+fn render_session_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
+    if app.sessions.is_empty() {
+        render_no_sessions(f, app, area);
+        return;
+    }
+
+    let sep_width = area.width as usize;
+    let body_width = (area.width as usize).saturating_sub(6); // stripe(2) + icon(2) + gap(1) + right margin(1)
+    let selected_idx = app.selected_session_idx();
+
+    let items: Vec<ListItem> = app
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(idx, session)| {
+            let is_selected = selected_idx == Some(idx);
+            let is_stale_only = session.all_agents_stale && app.dim_stale;
+            let (icon_spans, base_style) = session_leading_icon(app, session);
+            let stripe_color = if is_stale_only {
+                app.palette.dimmed
+            } else if session.status.is_some() {
+                base_style.fg.unwrap_or(app.palette.dimmed)
+            } else if app.host_session_idx == Some(idx) {
+                app.palette.info
+            } else {
+                app.palette.dimmed
+            };
+            let mut stripe_style = Style::default().fg(stripe_color);
+            if is_selected {
+                stripe_style = stripe_style.bg(app.palette.highlight_row_bg);
+            }
+
+            let icon_cols: usize = icon_spans.iter().map(|(t, _)| display_width(t)).sum();
+            let icon_pad = if icon_cols < 2 {
+                " ".repeat(2 - icon_cols)
+            } else {
+                String::new()
+            };
+
+            let mut lines = Vec::new();
+            if idx > 0 {
+                lines.push(tile_divider(app, sep_width));
+            }
+
+            let name_style = if is_stale_only {
+                Style::default().fg(app.palette.dimmed)
+            } else if app.host_session_idx == Some(idx) {
+                Style::default()
+                    .fg(app.palette.text)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.palette.text)
+            };
+
+            let win_badge = vec![Span::styled(
+                format!("{}w", session.window_count),
+                Style::default().fg(app.palette.dimmed),
+            )];
+            let mut line1: Vec<Span<'static>> = vec![Span::styled("▌ ", stripe_style)];
+            for (text, style) in icon_spans {
+                line1.push(Span::styled(text, style));
+            }
+            if !icon_pad.is_empty() {
+                line1.push(Span::raw(icon_pad));
+            }
+            line1.push(Span::raw(" "));
+            line1.extend(compose_left_right_spans(
+                &session.name,
+                name_style,
+                win_badge,
+                body_width,
+            ));
+            line1.push(Span::raw(" "));
+            if is_selected {
+                apply_selection_bg(&mut line1, app.palette.highlight_row_bg);
+            }
+            lines.push(Line::from(line1));
+
+            let status_spans = session_agent_status_spans(app, session);
+            let active_win = session.active_window_name.as_deref().unwrap_or("");
+            if !active_win.is_empty() || !status_spans.is_empty() {
+                let mut line2: Vec<Span<'static>> = vec![
+                    Span::styled("▌ ", stripe_style),
+                    Span::raw("  "),
+                    Span::raw(" "),
+                ];
+                line2.extend(compose_left_right_spans(
+                    active_win,
+                    Style::default().fg(app.palette.dimmed),
+                    status_spans,
+                    body_width,
+                ));
+                line2.push(Span::raw(" "));
+                if is_selected {
+                    apply_selection_bg(&mut line2, app.palette.highlight_row_bg);
+                }
+                lines.push(Line::from(line2));
+            }
+
+            if idx == app.sessions.len() - 1 {
+                lines.push(tile_divider(app, sep_width));
+            }
+
+            ListItem::new(lines)
+        })
+        .collect();
+
+    let heights: Vec<_> = items.iter().map(ListItem::height).collect();
+    app.tile_heights.clone_from(&heights);
+    let selected_row = app.viewport_selection().unwrap_or(0);
+    let full_height = area.height as usize;
+    let viewport = tile_viewport(&heights, app.list_state.offset(), selected_row, full_height);
+
+    let more = viewport.as_ref().is_some_and(|view| view.more);
+    let list_area = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        area.height.saturating_sub(u16::from(more)),
+    );
+    if let Some(view) = &viewport {
+        *app.list_state.offset_mut() = view.start;
+        let visible_height: usize = heights[view.start..view.end].iter().sum();
+        app.list_area = Rect::new(area.x, list_area.y, area.width, visible_height as u16);
+    } else {
+        app.list_area = Rect::new(area.x, list_area.y, area.width, 0);
+    }
+
+    let list = List::new(items).scroll_padding(0);
+    render_list(f, app, list, list_area);
+
+    if let Some(view) = viewport.filter(|view| view.more) {
+        let hidden = app.sessions.len().saturating_sub(view.end);
+        let text = truncate_to_width(&format!("↓ {} more", hidden), area.width as usize);
+        f.render_widget(
+            Line::from(Span::styled(text, Style::default().fg(app.palette.dimmed))),
+            Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        );
+    }
+}
+
+fn render_horizontal_sessions(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
+    let block = Block::default().padding(Padding::new(1, 1, 0, 0));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    app.list_area = inner;
+    app.horizontal_hitboxes.clear();
+
+    if app.sessions.is_empty() {
+        render_no_sessions(f, app, inner);
+        return;
+    }
+
+    let row_count = (inner.height as usize).clamp(1, 2);
+    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new(); row_count];
+    let mut x = inner.x;
+    let max_x = inner.x.saturating_add(inner.width);
+    let selected_idx = app.selected_session_idx();
+    let start = app
+        .first_visible_agent_idx
+        .min(app.sessions.len().saturating_sub(1));
+    app.first_visible_agent_idx = start;
+    let mut visible_count = 0;
+
+    for (idx, session) in app.sessions.iter().enumerate().skip(start) {
+        let available = max_x.saturating_sub(x) as usize;
+        if available == 0 {
+            break;
+        }
+        let chip_width = available.min(app.horizontal_item_width);
+        let width = chip_width as u16;
+        if x.saturating_add(width) > max_x {
+            break;
+        }
+
+        let is_selected = selected_idx == Some(idx);
+        let (icon_spans, _) = session_leading_icon(app, session);
+        let mut line1: Vec<Span<'static>> = icon_spans
+            .into_iter()
+            .map(|(text, style)| Span::styled(text, style))
+            .collect();
+        line1.push(Span::raw(" "));
+        let prefix_cols: usize = line1
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+        let win_badge = vec![Span::styled(
+            format!("{}w", session.window_count),
+            Style::default().fg(app.palette.dimmed),
+        )];
+        let name_style = if app.host_session_idx == Some(idx) {
+            Style::default()
+                .fg(app.palette.text)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(app.palette.text)
+        };
+        line1.extend(compose_left_right_spans(
+            &session.name,
+            name_style,
+            win_badge,
+            chip_width.saturating_sub(prefix_cols),
+        ));
+        if is_selected {
+            apply_selection_bg(&mut line1, app.palette.highlight_row_bg);
+        }
+        pad_spans_to_width(
+            &mut line1,
+            chip_width,
+            is_selected.then_some(app.palette.highlight_row_bg),
+        );
+        rows[0].extend(line1);
+
+        if row_count >= 2 {
+            let mut line2 = compose_left_right_spans(
+                session.active_window_name.as_deref().unwrap_or(""),
+                Style::default().fg(app.palette.dimmed),
+                session_agent_status_spans(app, session),
+                chip_width,
+            );
+            if is_selected {
+                apply_selection_bg(&mut line2, app.palette.highlight_row_bg);
+            }
+            pad_spans_to_width(
+                &mut line2,
+                chip_width,
+                is_selected.then_some(app.palette.highlight_row_bg),
+            );
+            rows[1].extend(line2);
+        }
+
+        app.horizontal_hitboxes.push(super::app::HitBox {
+            idx,
+            x_start: x,
+            x_end: x.saturating_add(width),
+        });
+        x = x.saturating_add(width);
+        visible_count += 1;
+
+        if x.saturating_add(2) < max_x && idx + 1 < app.sessions.len() {
+            for row in &mut rows {
+                row.push(Span::raw(" "));
+                row.push(Span::styled("│", Style::default().fg(app.palette.border)));
+                row.push(Span::raw(" "));
+            }
+            x = x.saturating_add(3);
+        }
+    }
+
+    app.ensure_selected_visible(visible_count);
+    for (row_idx, spans) in rows.into_iter().enumerate() {
+        f.render_widget(
+            Line::from(spans),
+            Rect::new(inner.x, inner.y + row_idx as u16, inner.width, 1),
         );
     }
 }
@@ -2645,5 +3117,77 @@ mod tests {
             sanitize_pane_title(Some("⠋⠙ OC | Investigating..."), "worktree", "project"),
             Some("Investigating...")
         );
+    }
+
+    #[test]
+    fn sessions_mode_renders_tiles_compact_and_help() {
+        let mut app = SidebarApp::test_with_template_error(TemplateError {
+            location: String::new(),
+            message: String::new(),
+        });
+        app.template_error = None;
+        app.display_mode = SidebarDisplayMode::Sessions;
+        app.layout_mode = SidebarLayoutMode::Tiles;
+        app.sessions = vec![
+            SidebarSession {
+                name: "dev-forge".to_string(),
+                window_count: 3,
+                active_window_name: Some("engine".to_string()),
+                attached: true,
+                activity_ts: None,
+                agent_count: 2,
+                waiting_count: 1,
+                done_count: 1,
+                working_count: 0,
+                stale_count: 0,
+                status: Some(AgentStatus::Waiting),
+                all_agents_stale: false,
+            },
+            SidebarSession {
+                name: "notes".to_string(),
+                window_count: 1,
+                active_window_name: Some("vim".to_string()),
+                attached: false,
+                activity_ts: None,
+                agent_count: 0,
+                waiting_count: 0,
+                done_count: 0,
+                working_count: 0,
+                stale_count: 0,
+                status: None,
+                all_agents_stale: false,
+            },
+        ];
+        app.rebuild_rows();
+        app.select_index(0);
+
+        let backend = TestBackend::new(34, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rendered: String = (0..12)
+            .flat_map(|y| (0..34).map(move |x| buffer[(x, y)].symbol()))
+            .collect();
+        assert!(rendered.contains("dev-forge"));
+        assert!(rendered.contains("3w"));
+        assert!(rendered.contains("engine"));
+        assert!(rendered.contains("notes"));
+        assert!(rendered.contains("1w"));
+        assert!(rendered.contains("sessions · tab: agents"));
+
+        // Compact mode renders every session on a single line.
+        app.layout_mode = SidebarLayoutMode::Compact;
+        terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let compact: String = (0..12)
+            .flat_map(|y| (0..34).map(move |x| buffer[(x, y)].symbol()))
+            .collect();
+        assert!(compact.contains("dev-forge"));
+        assert!(compact.contains("notes"));
+
+        // Help overlay in sessions mode advertises Tab to return to agents view.
+        let entries = help_entries(&app);
+        assert!(entries.contains(&("tab", "agents view")));
     }
 }

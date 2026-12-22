@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::{Config, SidebarPosition};
+use crate::config::{Config, SidebarDisplayMode, SidebarPosition};
 use crate::git::GitStatus;
 use crate::github::{CheckSummary, PrSummary};
 use crate::multiplexer::{
@@ -30,7 +30,9 @@ use crate::multiplexer::{
 use crate::state::StateStore;
 
 use super::app::{SidebarFilterMode, SidebarLayoutMode};
-use super::snapshot::{CheckPathEntry, PrPathEntry, SnapshotInputs, build_snapshot};
+use super::snapshot::{
+    CheckPathEntry, PrPathEntry, SessionObservation, SnapshotInputs, build_snapshot,
+};
 
 /// Compute the socket path for a multiplexer instance.
 pub fn socket_path(instance_id: &str) -> PathBuf {
@@ -47,6 +49,7 @@ struct MuxState {
     pane_window_indexes: HashMap<String, u32>,
     active_pane_ids: HashSet<String>,
     window_pane_counts: HashMap<String, usize>,
+    sessions: Vec<SessionObservation>,
     server_boot_id: Option<String>,
     position: Option<String>,
     layout: Option<String>,
@@ -54,6 +57,7 @@ struct MuxState {
     views_enabled: Option<String>,
     sleeping_panes: Option<String>,
     group_by: Option<String>,
+    mode: Option<String>,
     expanded_groups: Option<String>,
 }
 
@@ -68,6 +72,17 @@ fn query_tmux_state(tmux: &TmuxBackend) -> Result<MuxState> {
         pane_window_indexes: snapshot.pane_window_indexes,
         active_pane_ids: snapshot.active_pane_ids,
         window_pane_counts: snapshot.window_pane_counts,
+        sessions: snapshot
+            .sessions
+            .into_iter()
+            .map(|s| SessionObservation {
+                name: s.name,
+                window_count: s.window_count,
+                active_window_name: s.active_window_name,
+                attached: s.attached,
+                activity_ts: s.activity_ts,
+            })
+            .collect(),
         server_boot_id: snapshot.server_boot_id,
         position: snapshot.position,
         layout: snapshot.layout,
@@ -75,6 +90,7 @@ fn query_tmux_state(tmux: &TmuxBackend) -> Result<MuxState> {
         views_enabled: snapshot.views_enabled,
         sleeping_panes: snapshot.sleeping_panes,
         group_by: snapshot.group_by,
+        mode: snapshot.mode,
         expanded_groups: snapshot.expanded_groups,
     })
 }
@@ -86,6 +102,19 @@ fn query_zellij_state(
     let observation = zellij.sidebar_observation()?;
     let snapshot = observation.snapshot;
     let state = super::session_state::read(instance_id)?;
+    let tab_count = observation.tabs.len().max(1);
+    let active_tab = snapshot
+        .live_panes
+        .values()
+        .find(|pane| {
+            pane.window_id.as_deref().is_some_and(|wid| {
+                snapshot
+                    .active_windows
+                    .iter()
+                    .any(|(_, active_wid)| active_wid == wid)
+            })
+        })
+        .and_then(|pane| pane.window.clone());
     Ok((
         MuxState {
             live_panes: snapshot.live_panes,
@@ -95,6 +124,13 @@ fn query_zellij_state(
             pane_window_indexes: snapshot.pane_window_indexes,
             active_pane_ids: snapshot.active_pane_ids,
             window_pane_counts: snapshot.window_pane_counts,
+            sessions: vec![SessionObservation {
+                name: instance_id.to_string(),
+                window_count: tab_count,
+                active_window_name: active_tab,
+                attached: true,
+                activity_ts: None,
+            }],
             server_boot_id: None,
             position: state.position.map(|position| match position {
                 SidebarPosition::Left => "left".to_string(),
@@ -111,6 +147,7 @@ fn query_zellij_state(
                     .join(" "),
             ),
             group_by: state.group_by,
+            mode: state.mode,
             expanded_groups: Some(state.expanded_groups.join("\t")),
         },
         observation.tabs,
@@ -205,6 +242,8 @@ fn snapshots_equal(
         position: _,
         layout_mode: _,
         filter_mode: _,
+        display_mode: _,
+        sessions: _,
         window_views: _,
         active_windows: _,
         active_pane_ids: _,
@@ -226,6 +265,8 @@ fn snapshots_equal(
     left.position == right.position
         && left.layout_mode == right.layout_mode
         && left.filter_mode == right.filter_mode
+        && left.display_mode == right.display_mode
+        && left.sessions == right.sessions
         && left.window_views == right.window_views
         && left.active_windows == right.active_windows
         && left.active_pane_ids == right.active_pane_ids
@@ -450,6 +491,23 @@ fn read_sidebar_group_by(
     }
 
     cfg.sidebar.group_by()
+}
+
+/// Read the sidebar display mode from the tmux global override, falling back
+/// to settings.json and then to the configured mode.
+fn read_sidebar_display_mode(cfg: &Config, tmux_value: Option<&str>) -> SidebarDisplayMode {
+    if let Some(value) = tmux_value {
+        return super::parse_sidebar_display_mode(value).unwrap_or(cfg.sidebar.mode());
+    }
+
+    if let Ok(store) = StateStore::new()
+        && let Ok(settings) = store.load_settings()
+        && let Some(ref mode) = settings.sidebar_mode
+    {
+        return super::parse_sidebar_display_mode(mode).unwrap_or(cfg.sidebar.mode());
+    }
+
+    cfg.sidebar.mode()
 }
 
 /// Group labels the user expanded, from the tmux global option. Labels are
@@ -2548,6 +2606,7 @@ pub fn run() -> Result<()> {
             let (
                 position,
                 layout_mode,
+                display_mode,
                 sort,
                 group_by,
                 collapse_stale,
@@ -2559,6 +2618,7 @@ pub fn run() -> Result<()> {
                     read_sidebar_position(&cfg, tmux_state.position.as_deref()),
                     read_sidebar_layout_mode(&cfg, tmux_state.layout.as_deref())
                         .unwrap_or_default(),
+                    read_sidebar_display_mode(&cfg, tmux_state.mode.as_deref()),
                     cfg.sidebar.sort.unwrap_or_default(),
                     read_sidebar_group_by(&cfg, tmux_state.group_by.as_deref()),
                     cfg.sidebar.collapse_stale(),
@@ -2584,6 +2644,7 @@ pub fn run() -> Result<()> {
                     position,
                     layout_mode,
                     filter_mode: read_sidebar_filter_mode(tmux_state.filter.as_deref()),
+                    display_mode,
                     sort,
                     group_by,
                     collapse_stale,
@@ -2797,6 +2858,7 @@ struct TickInput {
     position: SidebarPosition,
     layout_mode: SidebarLayoutMode,
     filter_mode: SidebarFilterMode,
+    display_mode: SidebarDisplayMode,
     sort: crate::config::SidebarSort,
     group_by: Option<crate::config::SidebarGroupBy>,
     collapse_stale: bool,
@@ -2846,6 +2908,7 @@ fn compute_tick(
         position,
         layout_mode,
         filter_mode,
+        display_mode,
         sort,
         group_by,
         collapse_stale,
@@ -2895,6 +2958,8 @@ fn compute_tick(
         position,
         layout_mode,
         filter_mode,
+        display_mode,
+        session_observations: tmux_state.sessions,
         sort,
         group_by,
         collapse_stale,
@@ -3642,6 +3707,8 @@ mod tests {
             position: SidebarPosition::Left,
             layout_mode: SidebarLayoutMode::Tiles,
             filter_mode: SidebarFilterMode::None,
+            display_mode: SidebarDisplayMode::Agents,
+            sessions: Vec::new(),
             group_by: None,
             expanded_groups: Vec::new(),
             stale_pane_ids: std::collections::HashSet::new(),
@@ -5106,6 +5173,7 @@ mod tests {
                         pane_window_indexes: HashMap::new(),
                         active_pane_ids: HashSet::new(),
                         window_pane_counts: HashMap::new(),
+                        sessions: Vec::new(),
                         server_boot_id: None,
                         position: None,
                         layout: None,
@@ -5113,6 +5181,7 @@ mod tests {
                         views_enabled: None,
                         sleeping_panes: None,
                         group_by: None,
+                        mode: None,
                         expanded_groups: None,
                     },
                     captured_panes: captures,
@@ -5126,6 +5195,7 @@ mod tests {
                     position: SidebarPosition::Left,
                     layout_mode: SidebarLayoutMode::default(),
                     filter_mode: SidebarFilterMode::default(),
+                    display_mode: SidebarDisplayMode::default(),
                     git_statuses: HashMap::new(),
                     pr_statuses: HashMap::new(),
                     check_statuses: HashMap::new(),

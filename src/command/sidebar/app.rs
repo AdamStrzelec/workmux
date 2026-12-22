@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::cmd::Cmd;
 use crate::config::{
-    AgentIcons, Config, SidebarEnterAction, SidebarGroupBy, SidebarPosition, SidebarWidth,
-    StatusIcons, TemplatesConfig, ThemeConfig, ThemeMode,
+    AgentIcons, Config, SidebarDisplayMode, SidebarEnterAction, SidebarGroupBy, SidebarPosition,
+    SidebarWidth, StatusIcons, TemplatesConfig, ThemeConfig, ThemeMode,
 };
 use crate::git::GitStatus;
 use crate::github::{CheckSummary, PrSummary};
@@ -25,7 +25,7 @@ use crate::multiplexer::{AgentPane, Multiplexer};
 
 use crate::ui::theme::ThemePalette;
 
-use super::snapshot::{SidebarSnapshot, group_label};
+use super::snapshot::{SidebarSession, SidebarSnapshot, group_label};
 use super::template::parser::{ParseError, Token, TokenId, parse_line};
 
 /// Sidebar layout mode.
@@ -245,6 +245,7 @@ pub enum SidebarRow {
         count: usize,
     },
     Agent(usize),
+    Session(usize),
     /// A labeled rule. Marks where the groups holding no live work begin.
     Rule {
         label: String,
@@ -271,8 +272,15 @@ pub const STALE_RULE_LABEL: &str = "STALE";
 pub struct SidebarApp {
     pub mux: Arc<dyn Multiplexer>,
     pub agents: Vec<AgentPane>,
-    /// Presentation rows over `agents`. Without grouping this is one `Agent`
-    /// row per agent in order, so row indices equal agent indices.
+    /// All live multiplexer sessions (including sessions without agents).
+    pub sessions: Vec<SidebarSession>,
+    /// Active display mode: active agents or all tmux sessions.
+    pub display_mode: SidebarDisplayMode,
+    /// Index of the sidebar's host session inside `sessions`.
+    pub host_session_idx: Option<usize>,
+    /// Presentation rows over `agents` (or `sessions` in Sessions mode). Without
+    /// grouping this is one `Agent` row per agent in order, so row indices equal
+    /// agent indices.
     pub rows: Vec<SidebarRow>,
     /// Grouping the daemon ordered the current agent list with.
     pub group_by: Option<SidebarGroupBy>,
@@ -396,6 +404,9 @@ impl SidebarApp {
         Self {
             mux: Arc::new(crate::multiplexer::TmuxBackend::new()),
             agents: Vec::new(),
+            sessions: Vec::new(),
+            display_mode: SidebarDisplayMode::Agents,
+            host_session_idx: None,
             has_loaded_snapshot: true,
             rows: Vec::new(),
             group_by: None,
@@ -503,6 +514,9 @@ impl SidebarApp {
         let mut app = Self {
             mux,
             agents: Vec::new(),
+            sessions: Vec::new(),
+            display_mode: config.sidebar.mode(),
+            host_session_idx: None,
             has_loaded_snapshot: false,
             rows: Vec::new(),
             group_by: None,
@@ -588,6 +602,13 @@ impl SidebarApp {
         self.position = snapshot.position;
         self.layout_mode = snapshot.layout_mode;
         self.filter_mode = snapshot.filter_mode;
+        let previous_display_mode = self.display_mode;
+        self.display_mode = snapshot.display_mode;
+        let selected_session_name = self
+            .selected_session_idx()
+            .and_then(|i| self.sessions.get(i))
+            .map(|s| s.name.clone());
+        let previous_session_idx = self.selected_session_idx();
         let window_view = self
             .host_window_id()
             .and_then(|window| snapshot.window_views.get(window))
@@ -635,6 +656,10 @@ impl SidebarApp {
         self.expanded_groups = snapshot.expanded_groups.into_iter().collect();
         self.stale_pane_ids = snapshot.stale_pane_ids;
         self.agents = snapshot.agents;
+        self.sessions = snapshot.sessions;
+        self.host_session_idx = self
+            .host_session()
+            .and_then(|name| self.sessions.iter().position(|s| s.name == name));
 
         if let Some(view) = window_view {
             self.agents
@@ -656,6 +681,30 @@ impl SidebarApp {
         // Rows are rebuilt after filtering so header counts reflect what this
         // client actually shows.
         self.rebuild_rows();
+
+        if self.display_mode == SidebarDisplayMode::Sessions {
+            let restored_session = if previous_display_mode == SidebarDisplayMode::Sessions
+                && let Some(ref name) = selected_session_name
+            {
+                if let Some(idx) = self.sessions.iter().position(|s| &s.name == name) {
+                    Some(idx)
+                } else if !self.sessions.is_empty() {
+                    Some(
+                        previous_session_idx
+                            .unwrap_or(0)
+                            .min(self.sessions.len() - 1),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                self.host_session_idx
+                    .or_else(|| (!self.sessions.is_empty()).then_some(0))
+            };
+            self.select_session(restored_session);
+            self.sync_selection();
+            return;
+        }
 
         // A source sidebar leaves the exact agent pane ID on the destination
         // pane before switching to it. Consume that one-shot handoff when this
@@ -705,9 +754,17 @@ impl SidebarApp {
         self.sync_selection();
     }
 
-    /// Select the agent belonging to this sidebar's host window (only in FollowHost mode).
+    /// Select the agent (or session) belonging to this sidebar's host (only in FollowHost mode).
     pub fn sync_selection(&mut self) {
         if self.selection_mode != SelectionMode::FollowHost {
+            return;
+        }
+        if self.display_mode == SidebarDisplayMode::Sessions {
+            if self.host_session_idx.is_some() || self.host_session().is_some() {
+                self.select_session(self.host_session_idx);
+            }
+            *self.list_state.offset_mut() = 0;
+            self.first_visible_agent_idx = 0;
             return;
         }
         // A host window without an agent (e.g. a plain shell tab) highlights
@@ -879,16 +936,26 @@ impl SidebarApp {
 
         if !self.has_loaded_snapshot
             || (self.status_icons.working.is_none()
+                && ((self.display_mode == SidebarDisplayMode::Agents
+                    && self
+                        .agents
+                        .iter()
+                        .any(|agent| agent.status == Some(crate::multiplexer::AgentStatus::Working)))
+                    || (self.display_mode == SidebarDisplayMode::Sessions
+                        && self.sessions.iter().any(|session| {
+                            session.status == Some(crate::multiplexer::AgentStatus::Working)
+                        }))))
+            || (self.display_mode == SidebarDisplayMode::Agents
                 && self
-                    .agents
-                    .iter()
-                    .any(|agent| agent.status == Some(crate::multiplexer::AgentStatus::Working)))
-            || self
-                .check_statuses
-                .values()
-                .any(|summary| matches!(summary.state, crate::github::CheckState::Pending { .. }))
+                    .check_statuses
+                    .values()
+                    .any(|summary| matches!(summary.state, crate::github::CheckState::Pending { .. })))
         {
             return Some(ANIMATION_INTERVAL);
+        }
+
+        if self.display_mode == SidebarDisplayMode::Sessions {
+            return None;
         }
 
         self.agents
@@ -897,12 +964,19 @@ impl SidebarApp {
             .then_some(ELAPSED_INTERVAL)
     }
 
-    /// Rebuild presentation rows from the current (already filtered) agents.
+    /// Rebuild presentation rows from the current (already filtered) agents,
+    /// or from live sessions when `display_mode == SidebarDisplayMode::Sessions`.
     ///
     /// Headers and folds appear only in vertical sidebars with grouping
     /// active; the horizontal bar and the flat list keep one row per agent, so
     /// row indices equal agent indices.
     pub(crate) fn rebuild_rows(&mut self) {
+        if self.display_mode == SidebarDisplayMode::Sessions {
+            self.rows = (0..self.sessions.len()).map(SidebarRow::Session).collect();
+            self.jump_numbers.clear();
+            return;
+        }
+
         let group_by = match self.group_by {
             Some(mode) if self.position != SidebarPosition::Top => mode,
             _ => {
@@ -1188,14 +1262,42 @@ impl SidebarApp {
             .collect()
     }
 
-    /// Rows the selection can rest on: agents and the toggles that stand for
-    /// folded ones. Headers and rules are labels and stay unreachable.
+    /// Session index of a presentation row, or `None` if not a session row.
+    pub fn session_of_row(&self, row: usize) -> Option<usize> {
+        match self.rows.get(row) {
+            Some(SidebarRow::Session(idx)) => Some(*idx),
+            _ => None,
+        }
+    }
+
+    /// Presentation row of a session.
+    pub fn row_of_session(&self, session_idx: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| matches!(row, SidebarRow::Session(idx) if *idx == session_idx))
+    }
+
+    /// Currently selected session index in Sessions mode.
+    pub fn selected_session_idx(&self) -> Option<usize> {
+        self.list_state
+            .selected()
+            .and_then(|row| self.session_of_row(row))
+    }
+
+    fn select_session(&mut self, session_idx: Option<usize>) {
+        let row = session_idx.and_then(|idx| self.row_of_session(idx));
+        self.list_state.select(row);
+    }
+
+    /// Rows the selection can rest on: agents, sessions, and the toggles that
+    /// stand for folded agents. Headers and rules are labels and stay unreachable.
     fn selectable_rows(&self) -> Vec<usize> {
         self.rows
             .iter()
             .enumerate()
             .filter_map(|(row, entry)| match entry {
                 SidebarRow::Agent(_)
+                | SidebarRow::Session(_)
                 | SidebarRow::StaleTail { .. }
                 | SidebarRow::StaleGroup { .. } => Some(row),
                 _ => None,
@@ -1267,7 +1369,7 @@ impl SidebarApp {
 
     pub fn select_first(&mut self) {
         self.selection_mode = SelectionMode::Manual;
-        if let Some((row, _)) = self.visible_agents().first() {
+        if let Some(row) = self.selectable_rows().first() {
             self.list_state.select(Some(*row));
         }
     }
@@ -1300,6 +1402,12 @@ impl SidebarApp {
 
     pub fn select_index(&mut self, idx: usize) {
         self.selection_mode = SelectionMode::Manual;
+        if self.display_mode == SidebarDisplayMode::Sessions {
+            if !self.sessions.is_empty() {
+                self.select_session(Some(idx.min(self.sessions.len() - 1)));
+            }
+            return;
+        }
         if !self.agents.is_empty() {
             self.select_agent(Some(idx.min(self.agents.len() - 1)));
         }
@@ -1316,8 +1424,13 @@ impl SidebarApp {
     }
 
     pub fn hit_test(&self, column: u16, row: u16) -> Option<usize> {
-        self.hit_test_row(column, row)
-            .and_then(|row| self.agent_of_row(row))
+        self.hit_test_row(column, row).and_then(|row| {
+            if self.display_mode == SidebarDisplayMode::Sessions {
+                self.session_of_row(row)
+            } else {
+                self.agent_of_row(row)
+            }
+        })
     }
 
     /// Group whose toggle sits under the cursor, if any.
@@ -1334,7 +1447,7 @@ impl SidebarApp {
 
     /// Presentation row under the cursor, if the cursor is over the list.
     fn hit_test_row(&self, column: u16, row: u16) -> Option<usize> {
-        if self.agents.is_empty() {
+        if self.rows.is_empty() {
             return None;
         }
         let area = self.list_area;
@@ -1390,6 +1503,10 @@ impl SidebarApp {
     }
 
     pub fn activate_selected(&mut self) {
+        if self.display_mode == SidebarDisplayMode::Sessions {
+            self.focus_selected();
+            return;
+        }
         match self.enter_action {
             SidebarEnterAction::Focus => self.focus_selected(),
             SidebarEnterAction::Select => self.select_selected_window(),
@@ -1397,6 +1514,22 @@ impl SidebarApp {
     }
 
     pub fn focus_selected(&mut self) {
+        if self.display_mode == SidebarDisplayMode::Sessions {
+            let Some(session_name) = self
+                .selected_session_idx()
+                .and_then(|idx| self.sessions.get(idx))
+                .map(|s| s.name.clone())
+            else {
+                return;
+            };
+            let target = format!("={session_name}");
+            if let Err(error) = self.mux.switch_to_session("", &target) {
+                warn!(%error, %session_name, "failed to switch to sidebar session");
+                return;
+            }
+            super::daemon_ctrl::signal_daemon_for(self.mux.as_ref());
+            return;
+        }
         let Some(agent) = self
             .selected_agent_idx()
             .and_then(|idx| self.agents.get(idx))
@@ -1639,6 +1772,56 @@ impl SidebarApp {
         super::daemon_ctrl::signal_daemon_for(self.mux.as_ref());
     }
 
+    /// Toggle between active agents and all tmux sessions across every sidebar.
+    pub fn toggle_display_mode(&mut self) {
+        let next = self.display_mode.toggle();
+        self.display_mode = next;
+        self.rebuild_rows();
+        match next {
+            SidebarDisplayMode::Sessions => {
+                let target = self
+                    .host_session_idx
+                    .or_else(|| (!self.sessions.is_empty()).then_some(0));
+                self.select_session(target);
+            }
+            SidebarDisplayMode::Agents => {
+                let target = self
+                    .host_agent_idx
+                    .or_else(|| (!self.agents.is_empty()).then_some(0));
+                self.select_agent(target);
+            }
+        }
+        *self.list_state.offset_mut() = 0;
+        self.first_visible_agent_idx = 0;
+
+        #[cfg(not(test))]
+        {
+            let result = if self.mux.name() == "zellij" {
+                super::session_state::update(&self.mux.instance_id(), |state| {
+                    state.mode = Some(next.as_str().to_string());
+                })
+                .map(|_| ())
+            } else {
+                Cmd::new("tmux")
+                    .args(&["set-option", "-g", "@workmux_sidebar_mode", next.as_str()])
+                    .run()
+                    .map(|_| ())
+            };
+            if let Err(error) = result {
+                warn!(%error, "failed to persist sidebar display mode");
+            }
+            match crate::state::StateStore::new().and_then(|store| {
+                let mut settings = store.load_settings()?;
+                settings.sidebar_mode = Some(next.as_str().to_string());
+                store.save_settings(&settings)
+            }) {
+                Ok(()) => {}
+                Err(error) => warn!(%error, "failed to persist sidebar display mode to settings"),
+            }
+            super::daemon_ctrl::signal_daemon_for(self.mux.as_ref());
+        }
+    }
+
     pub fn window_prefix(&self) -> &str {
         &self.window_prefix
     }
@@ -1735,7 +1918,7 @@ impl SidebarApp {
                         if let Some(wid) = self.host_window_id() {
                             let _ = super::reflow(Some(wid));
                         }
-                    } else if super::width_exceeds_defensive_max(actual_width) {
+                    } else if super::width_outside_defensive_bounds(actual_width) {
                         if let Some(wid) = self.host_window_id().map(str::to_string) {
                             super::set_sidebar_width(expected);
                             self.suppress_resize_once = true;
@@ -2474,6 +2657,8 @@ mod tests {
             layout_mode: SidebarLayoutMode::Tiles,
             window_views: HashMap::new(),
             filter_mode: SidebarFilterMode::None,
+            display_mode: SidebarDisplayMode::Agents,
+            sessions: Vec::new(),
             group_by: None,
             expanded_groups: Vec::new(),
             stale_pane_ids: std::collections::HashSet::new(),
@@ -2725,6 +2910,8 @@ mod grouping_tests {
             layout_mode: SidebarLayoutMode::Tiles,
             window_views: HashMap::new(),
             filter_mode: SidebarFilterMode::None,
+            display_mode: SidebarDisplayMode::Agents,
+            sessions: Vec::new(),
             group_by,
             expanded_groups: Vec::new(),
             active_windows: std::collections::HashSet::new(),
