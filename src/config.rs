@@ -640,6 +640,9 @@ pub struct SidebarConfig {
     /// "none" keeps one combined list.
     pub group_by: Option<SidebarGroupBy>,
 
+    /// Primary sidebar view mode: "agents" (default) or "sessions" (all tmux sessions).
+    pub mode: Option<SidebarDisplayMode>,
+
     /// Dim agents whose sidebar activity state exceeds the stale threshold.
     /// Default: true.
     pub dim_stale: Option<bool>,
@@ -676,6 +679,38 @@ impl SidebarConfig {
         match self.group_by? {
             SidebarGroupBy::None => None,
             mode => Some(mode),
+        }
+    }
+
+    /// Primary display mode for the sidebar (`agents` or `sessions`).
+    pub fn mode(&self) -> SidebarDisplayMode {
+        self.mode.unwrap_or_default()
+    }
+}
+
+/// Sidebar display mode: active agents or all multiplexer sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarDisplayMode {
+    /// Show active agents (default).
+    #[default]
+    Agents,
+    /// Show all tmux sessions, including sessions without agents.
+    Sessions,
+}
+
+impl SidebarDisplayMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Agents => Self::Sessions,
+            Self::Sessions => Self::Agents,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Sessions => "sessions",
         }
     }
 }
@@ -3503,6 +3538,7 @@ impl Config {
             },
             sort: project.sidebar.sort.or(self.sidebar.sort),
             group_by: project.sidebar.group_by.or(self.sidebar.group_by),
+            mode: project.sidebar.mode.or(self.sidebar.mode),
             dim_stale: project.sidebar.dim_stale.or(self.sidebar.dim_stale),
             collapse_stale: project
                 .sidebar

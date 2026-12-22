@@ -1140,6 +1140,16 @@ pub enum SidebarAction {
         #[arg(long, conflicts_with = "mode")]
         clear: bool,
     },
+    /// Set sidebar display mode. Toggles between agents and sessions if no mode
+    /// is given.
+    Mode {
+        /// Display mode: "agents" or "sessions"
+        #[arg(value_name = "MODE")]
+        mode: Option<String>,
+        /// Drop the runtime display mode and follow the config file again
+        #[arg(long, conflicts_with = "mode")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1631,6 +1641,9 @@ pub fn run() -> Result<()> {
             }
             Some(SidebarAction::Group { mode, clear }) => {
                 command::sidebar::set_group_by(mode.as_deref(), clear)
+            }
+            Some(SidebarAction::Mode { mode, clear }) => {
+                command::sidebar::set_display_mode(mode.as_deref(), clear)
             }
             None => {
                 if session {

@@ -6,12 +6,43 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent_display::extract_project_name;
-use crate::config::{SidebarGroupBy, SidebarPosition, SidebarSort, StatusIcons};
+use crate::config::{
+    SidebarDisplayMode, SidebarGroupBy, SidebarPosition, SidebarSort, StatusIcons,
+};
 use crate::git::GitStatus;
 use crate::github::{CheckSummary, PrSummary};
 use crate::multiplexer::{AgentPane, AgentStatus};
 
 use super::app::{SidebarFilterMode, SidebarLayoutMode};
+
+/// Raw multiplexer session metadata collected during a daemon tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionObservation {
+    pub name: String,
+    pub window_count: usize,
+    pub active_window_name: Option<String>,
+    pub attached: bool,
+    pub activity_ts: Option<u64>,
+}
+
+/// Summary of one multiplexer session for the sidebar's sessions display mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarSession {
+    pub name: String,
+    pub window_count: usize,
+    pub active_window_name: Option<String>,
+    pub attached: bool,
+    pub activity_ts: Option<u64>,
+    pub agent_count: usize,
+    pub waiting_count: usize,
+    pub done_count: usize,
+    pub working_count: usize,
+    pub stale_count: usize,
+    /// Most urgent active agent status in this session (`Waiting` > `Done` > `Working`).
+    pub status: Option<AgentStatus>,
+    /// True when the session has at least one agent and all of them are stale.
+    pub all_agents_stale: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PrPathEntry {
@@ -32,6 +63,10 @@ pub struct SidebarSnapshot {
     pub layout_mode: SidebarLayoutMode,
     #[serde(default)]
     pub filter_mode: SidebarFilterMode,
+    #[serde(default)]
+    pub display_mode: SidebarDisplayMode,
+    #[serde(default)]
+    pub sessions: Vec<SidebarSession>,
     #[serde(default)]
     pub window_views: HashMap<String, super::view::WindowView>,
     pub active_windows: HashSet<(String, String)>,
@@ -298,6 +333,8 @@ pub(crate) struct SnapshotInputs {
     pub position: SidebarPosition,
     pub layout_mode: SidebarLayoutMode,
     pub filter_mode: SidebarFilterMode,
+    pub display_mode: SidebarDisplayMode,
+    pub session_observations: Vec<SessionObservation>,
     pub sort: SidebarSort,
     pub group_by: Option<SidebarGroupBy>,
     /// Sink groups holding no live work below the rest, matching the client's
@@ -326,6 +363,8 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         position,
         layout_mode,
         filter_mode,
+        display_mode,
+        session_observations,
         sort,
         group_by,
         collapse_stale,
@@ -430,11 +469,15 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         })
         .collect();
 
+    let sessions = build_sidebar_sessions(&session_observations, &agents, &stale_pane_ids);
+
     SidebarSnapshot {
         window_views: HashMap::new(),
         position,
         layout_mode,
         filter_mode,
+        display_mode,
+        sessions,
         active_windows,
         active_pane_ids,
         window_pane_counts,
@@ -451,6 +494,94 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         agents,
         config_version: 0,
     }
+}
+
+fn build_sidebar_sessions(
+    observations: &[SessionObservation],
+    agents: &[AgentPane],
+    stale_pane_ids: &HashSet<String>,
+) -> Vec<SidebarSession> {
+    let mut by_name: HashMap<String, SidebarSession> = observations
+        .iter()
+        .map(|obs| {
+            (
+                obs.name.clone(),
+                SidebarSession {
+                    name: obs.name.clone(),
+                    window_count: obs.window_count,
+                    active_window_name: obs.active_window_name.clone(),
+                    attached: obs.attached,
+                    activity_ts: obs.activity_ts,
+                    agent_count: 0,
+                    waiting_count: 0,
+                    done_count: 0,
+                    working_count: 0,
+                    stale_count: 0,
+                    status: None,
+                    all_agents_stale: false,
+                },
+            )
+        })
+        .collect();
+
+    for agent in agents {
+        if agent.session.is_empty() {
+            continue;
+        }
+        let entry = by_name
+            .entry(agent.session.clone())
+            .or_insert_with(|| SidebarSession {
+                name: agent.session.clone(),
+                window_count: 1,
+                active_window_name: (!agent.window_name.is_empty())
+                    .then(|| agent.window_name.clone()),
+                attached: false,
+                activity_ts: agent.activity_ts(),
+                agent_count: 0,
+                waiting_count: 0,
+                done_count: 0,
+                working_count: 0,
+                stale_count: 0,
+                status: None,
+                all_agents_stale: false,
+            });
+        entry.agent_count += 1;
+        if stale_pane_ids.contains(&agent.pane_id) {
+            entry.stale_count += 1;
+        } else {
+            match agent.status {
+                Some(AgentStatus::Waiting) => entry.waiting_count += 1,
+                Some(AgentStatus::Done) => entry.done_count += 1,
+                Some(AgentStatus::Working) => entry.working_count += 1,
+                None => {}
+            }
+        }
+    }
+
+    let mut sessions: Vec<SidebarSession> = by_name
+        .into_values()
+        .map(|mut s| {
+            s.status = if s.waiting_count > 0 {
+                Some(AgentStatus::Waiting)
+            } else if s.done_count > 0 {
+                Some(AgentStatus::Done)
+            } else if s.working_count > 0 {
+                Some(AgentStatus::Working)
+            } else {
+                None
+            };
+            s.all_agents_stale = s.agent_count > 0 && s.stale_count == s.agent_count;
+            s
+        })
+        .collect();
+
+    sessions.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    sessions
 }
 
 #[cfg(test)]
@@ -1141,5 +1272,67 @@ mod tests {
 
         assert!(snapshot.pr_statuses.contains_key(&live_path));
         assert!(!snapshot.pr_statuses.contains_key(&stale_path));
+    }
+
+    #[test]
+    fn build_snapshot_builds_sorted_sessions_including_agentless_ones() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut waiting = grouped_agent("api", "zeta", 1, 10, now);
+        waiting.status = Some(AgentStatus::Waiting);
+        let mut done = grouped_agent("api", "zeta", 2, 20, now);
+        done.status = Some(AgentStatus::Done);
+        let mut stale_agent = grouped_agent("old", "dormant", 3, STALE_THRESHOLD_SECS + 60, now);
+        stale_agent.status = None;
+
+        let snapshot = build_snapshot(SnapshotInputs {
+            agents: vec![waiting, done, stale_agent],
+            session_observations: vec![
+                SessionObservation {
+                    name: "zeta".to_string(),
+                    window_count: 3,
+                    active_window_name: Some("claude".to_string()),
+                    attached: true,
+                    activity_ts: Some(now),
+                },
+                SessionObservation {
+                    name: "alpha-shell".to_string(),
+                    window_count: 2,
+                    active_window_name: Some("zsh".to_string()),
+                    attached: false,
+                    activity_ts: Some(now - 50),
+                },
+                SessionObservation {
+                    name: "dormant".to_string(),
+                    window_count: 1,
+                    active_window_name: Some("idle".to_string()),
+                    attached: false,
+                    activity_ts: Some(now - 5000),
+                },
+            ],
+            display_mode: SidebarDisplayMode::Sessions,
+            ..Default::default()
+        });
+
+        assert_eq!(snapshot.display_mode, SidebarDisplayMode::Sessions);
+        let names: Vec<&str> = snapshot.sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha-shell", "dormant", "zeta"]);
+
+        assert_eq!(snapshot.sessions[0].window_count, 2);
+        assert_eq!(snapshot.sessions[0].agent_count, 0);
+        assert_eq!(snapshot.sessions[0].status, None);
+        assert!(!snapshot.sessions[0].all_agents_stale);
+
+        assert_eq!(snapshot.sessions[1].agent_count, 1);
+        assert_eq!(snapshot.sessions[1].stale_count, 1);
+        assert!(snapshot.sessions[1].all_agents_stale);
+
+        assert_eq!(snapshot.sessions[2].agent_count, 2);
+        assert_eq!(snapshot.sessions[2].waiting_count, 1);
+        assert_eq!(snapshot.sessions[2].done_count, 1);
+        assert_eq!(snapshot.sessions[2].status, Some(AgentStatus::Waiting));
+        assert!(!snapshot.sessions[2].all_agents_stale);
     }
 }

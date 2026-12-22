@@ -19,6 +19,7 @@ pub(super) struct SidebarSessionState {
     pub filter: Option<String>,
     pub sleeping_panes: HashSet<String>,
     pub group_by: Option<String>,
+    pub mode: Option<String>,
     pub expanded_groups: Vec<String>,
     pub ordered_agents: Vec<String>,
     pub daemon_pid: Option<u32>,

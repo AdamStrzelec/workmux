@@ -77,8 +77,19 @@ const SIDEBAR_STATE_FORMAT: &str = concat!(
     server_boot_format!(),
     "\x1f#{@workmux_sidebar_position}\x1f#{@workmux_sidebar_layout}",
     "\x1f#{@workmux_sidebar_filter}\x1f#{@workmux_sleeping_panes}",
-    "\x1f#{@workmux_sidebar_group_by}\x1f#{@workmux_sidebar_expanded}\x1f#{@workmux_sidebar_views_enabled}\x1f#{pane_current_path}"
+    "\x1f#{@workmux_sidebar_group_by}\x1f#{@workmux_sidebar_expanded}\x1f#{@workmux_sidebar_views_enabled}\x1f#{pane_current_path}",
+    "\x1f#{@workmux_sidebar_mode}\x1f#{session_activity}"
 );
+
+/// Summary of one tmux session captured during a sidebar observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TmuxSessionObservation {
+    pub name: String,
+    pub window_count: usize,
+    pub active_window_name: Option<String>,
+    pub attached: bool,
+    pub activity_ts: Option<u64>,
+}
 
 /// One tmux server observation containing every input needed by a daemon tick.
 #[derive(Debug)]
@@ -90,6 +101,7 @@ pub(crate) struct TmuxSidebarSnapshot {
     pub pane_window_indexes: HashMap<String, u32>,
     pub active_pane_ids: HashSet<String>,
     pub window_pane_counts: HashMap<String, usize>,
+    pub sessions: Vec<TmuxSessionObservation>,
     pub server_boot_id: Option<String>,
     pub position: Option<String>,
     pub layout: Option<String>,
@@ -97,6 +109,7 @@ pub(crate) struct TmuxSidebarSnapshot {
     pub views_enabled: Option<String>,
     pub sleeping_panes: Option<String>,
     pub group_by: Option<String>,
+    pub mode: Option<String>,
     pub expanded_groups: Option<String>,
 }
 
@@ -184,6 +197,7 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
         pane_window_indexes: HashMap::new(),
         active_pane_ids: HashSet::new(),
         window_pane_counts: HashMap::new(),
+        sessions: Vec::new(),
         server_boot_id: None,
         position: None,
         layout: None,
@@ -191,8 +205,16 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
         views_enabled: None,
         sleeping_panes: None,
         group_by: None,
+        mode: None,
         expanded_groups: None,
     };
+    struct SessionAcc {
+        windows: HashSet<String>,
+        active_window_name: Option<String>,
+        attached: bool,
+        activity_ts: Option<u64>,
+    }
+    let mut session_acc: HashMap<String, SessionAcc> = HashMap::new();
 
     for record in live_pane_records(output) {
         let fields = live_pane_fields(
@@ -201,7 +223,7 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
                 .or_else(|| record.strip_prefix(LIVE_PANE_ESCAPED_RECORD_SEPARATOR))
                 .unwrap_or(record),
         );
-        if fields.len() != 21 || fields[0].is_empty() {
+        if fields.len() != 23 || fields[0].is_empty() {
             return Err(anyhow!("tmux returned malformed sidebar state: {record:?}"));
         }
 
@@ -210,6 +232,7 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
             .parse()
             .map_err(|_| anyhow!("tmux returned malformed sidebar pane PID: {:?}", fields[1]))?;
         let session = fields[4].to_string();
+        let window_name = fields[5].to_string();
         let window_id = fields[6].to_string();
         let window_index = fields[11]
             .parse()
@@ -227,6 +250,7 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
         {
             return Err(anyhow!("tmux returned malformed sidebar state: {record:?}"));
         }
+        let session_activity_ts = fields[22].trim().parse::<u64>().ok();
         let status = nonempty(fields[7]);
         // Linked windows appear once per session, but their panes are shared.
         let first_occurrence = !snapshot.live_panes.contains_key(&pane_id);
@@ -238,7 +262,7 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
                 working_dir: PathBuf::from(fields[20]),
                 title: nonempty(fields[3]),
                 session: Some(session.clone()),
-                window: Some(fields[5].to_string()),
+                window: Some(window_name.clone()),
                 session_id: None,
                 window_id: nonempty(fields[6]),
                 window_index: Some(window_index),
@@ -257,6 +281,24 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
                 .entry(window_id.clone())
                 .or_default() += 1;
         }
+        let acc = session_acc
+            .entry(session.clone())
+            .or_insert_with(|| SessionAcc {
+                windows: HashSet::new(),
+                active_window_name: None,
+                attached: false,
+                activity_ts: session_activity_ts,
+            });
+        acc.windows.insert(window_id.clone());
+        if fields[8] == "1" {
+            acc.active_window_name = nonempty(&window_name);
+        }
+        if attached_clients > 0 {
+            acc.attached = true;
+        }
+        if acc.activity_ts.is_none() {
+            acc.activity_ts = session_activity_ts;
+        }
         if fields[8] == "1" && attached_clients > 0 {
             snapshot.active_windows.insert((session, window_id));
         }
@@ -272,9 +314,24 @@ fn parse_sidebar_snapshot(output: &str) -> Result<TmuxSidebarSnapshot> {
             snapshot.views_enabled = nonempty(fields[19]);
             snapshot.sleeping_panes = nonempty(fields[16]);
             snapshot.group_by = nonempty(fields[17]);
+            snapshot.mode = nonempty(fields[21]);
             snapshot.expanded_groups = nonempty(fields[18]);
         }
     }
+
+    snapshot.sessions = session_acc
+        .into_iter()
+        .map(|(name, acc)| TmuxSessionObservation {
+            name,
+            window_count: acc.windows.len(),
+            active_window_name: acc.active_window_name,
+            attached: acc.attached,
+            activity_ts: acc.activity_ts,
+        })
+        .collect();
+    snapshot
+        .sessions
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
 
     Ok(snapshot)
 }
@@ -1919,7 +1976,7 @@ mod tests {
 
     #[test]
     fn sidebar_snapshot_parses_one_server_observation() {
-        let output = "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f✓\x1f1\x1f1\x1f1\x1f4\x1f1700000000:42\x1ftop\x1fcompact\x1fsession\x1f%7 %8\x1fproject\x1fapi\tmobile\x1foff\x1f/repo\n\x1e%8\x1f12346\x1fbash\x1fShell\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f0\x1f4\x1f1700000000:42\x1ftop\x1fcompact\x1fsession\x1f%7 %8\x1fproject\x1fapi\tmobile\x1foff\x1f/repo\n";
+        let output = "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f✓\x1f1\x1f1\x1f1\x1f4\x1f1700000000:42\x1ftop\x1fcompact\x1fsession\x1f%7 %8\x1fproject\x1fapi\tmobile\x1foff\x1f/repo\x1fsessions\x1f1700000100\n\x1e%8\x1f12346\x1fbash\x1fShell\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f0\x1f4\x1f1700000000:42\x1ftop\x1fcompact\x1fsession\x1f%7 %8\x1fproject\x1fapi\tmobile\x1foff\x1f/repo\x1fsessions\x1f1700000100\n";
 
         let snapshot = parse_sidebar_snapshot(output).unwrap();
 
@@ -1947,14 +2004,25 @@ mod tests {
         assert_eq!(snapshot.views_enabled.as_deref(), Some("off"));
         assert_eq!(snapshot.sleeping_panes.as_deref(), Some("%7 %8"));
         assert_eq!(snapshot.group_by.as_deref(), Some("project"));
+        assert_eq!(snapshot.mode.as_deref(), Some("sessions"));
         assert_eq!(snapshot.expanded_groups.as_deref(), Some("api\tmobile"));
+        assert_eq!(
+            snapshot.sessions,
+            vec![TmuxSessionObservation {
+                name: "main".to_string(),
+                window_count: 1,
+                active_window_name: Some("work".to_string()),
+                attached: true,
+                activity_ts: Some(1700000100),
+            }]
+        );
     }
 
     #[test]
     fn sidebar_snapshot_accepts_attached_client_counts() {
         for attached in [0, 1, 2, 10] {
             let output = format!(
-                "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f{attached}\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\n"
+                "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f{attached}\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\x1f\x1f1700000000\n"
             );
             let snapshot = parse_sidebar_snapshot(&output).unwrap();
             assert_eq!(snapshot.live_panes.len(), 1);
@@ -1964,16 +2032,18 @@ mod tests {
                     .contains(&("main".into(), "@2".into())),
                 attached > 0
             );
+            assert_eq!(snapshot.sessions[0].attached, attached > 0);
         }
     }
 
     #[test]
     fn sidebar_snapshot_counts_linked_panes_once_and_tracks_each_session() {
-        let output = "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\n\x1e%8\x1f12346\x1fbash\x1fShell\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f0\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\n\x1e%7\x1f12345\x1fnode\x1fAgent\x1fother\x1fwork\x1f@2\x1f\x1f1\x1f2\x1f1\x1f9\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\n\x1e%8\x1f12346\x1fbash\x1fShell\x1fother\x1fwork\x1f@2\x1f\x1f1\x1f2\x1f0\x1f9\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\n";
+        let output = "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\x1f\x1f1700000000\n\x1e%8\x1f12346\x1fbash\x1fShell\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f0\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\x1f\x1f1700000000\n\x1e%7\x1f12345\x1fnode\x1fAgent\x1fother\x1fwork\x1f@2\x1f\x1f1\x1f2\x1f1\x1f9\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\x1f\x1f1700000000\n\x1e%8\x1f12346\x1fbash\x1fShell\x1fother\x1fwork\x1f@2\x1f\x1f1\x1f2\x1f0\x1f9\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\x1f\x1f1700000000\n";
         let snapshot = parse_sidebar_snapshot(output).unwrap();
         assert_eq!(snapshot.live_panes.len(), 2);
         assert_eq!(snapshot.window_pane_counts["@2"], 2);
         assert_eq!(snapshot.active_windows.len(), 2);
+        assert_eq!(snapshot.sessions.len(), 2);
         assert!(
             snapshot
                 .active_windows
@@ -1993,13 +2063,13 @@ mod tests {
         let error = parse_sidebar_snapshot("\x1e%7\x1f12345\n").unwrap_err();
         assert!(error.to_string().contains("malformed sidebar state"));
 
-        let malformed_pid = "\x1e%7\x1fnot-a-pid\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\n";
+        let malformed_pid = "\x1e%7\x1fnot-a-pid\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f1\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\x1f\x1f1700000000\n";
         let error = parse_sidebar_snapshot(malformed_pid).unwrap_err();
         assert!(error.to_string().contains("malformed sidebar pane PID"));
 
         for attached in ["", "-1", "invalid"] {
             let output = format!(
-                "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f{attached}\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\n"
+                "\x1e%7\x1f12345\x1fnode\x1fAgent\x1fmain\x1fwork\x1f@2\x1f\x1f1\x1f{attached}\x1f1\x1f4\x1f1700000000\x1fleft\x1ftiles\x1fnone\x1f\x1f\x1f\x1f\x1f/repo\x1f\x1f1700000000\n"
             );
             let error = parse_sidebar_snapshot(&output).unwrap_err();
             assert!(

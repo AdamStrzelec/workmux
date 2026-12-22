@@ -233,6 +233,10 @@ pub struct GlobalSettings {
     #[serde(default)]
     pub sidebar_group_by: Option<String>,
 
+    /// Sidebar display mode override: "agents" or "sessions"
+    #[serde(default)]
+    pub sidebar_mode: Option<String>,
+
     /// Version whose sidebar hint has been offered. A different version means
     /// the hint has not been shown for what is now installed.
     #[serde(default)]

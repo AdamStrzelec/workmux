@@ -55,6 +55,7 @@ const SIDEBAR_ROLE_VALUE: &str = "sidebar";
 const SIDEBAR_APPLIED_SIZE_OPTION: &str = "@workmux_sidebar_applied_size";
 const MIN_WIDTH: u16 = 25;
 const MAX_WIDTH: u16 = 50;
+pub(super) const MIN_SANE_WIDTH: u16 = 10;
 const MAX_SANE_WIDTH: u16 = 80;
 const MIN_HEIGHT: u16 = 1;
 const MAX_HEIGHT: u16 = 5;
@@ -333,6 +334,14 @@ pub(super) fn width_exceeds_defensive_max(width: u16) -> bool {
     width > MAX_SANE_WIDTH
 }
 
+pub(super) fn width_below_defensive_min(width: u16) -> bool {
+    width < MIN_SANE_WIDTH
+}
+
+pub(super) fn width_outside_defensive_bounds(width: u16) -> bool {
+    width_below_defensive_min(width) || width_exceeds_defensive_max(width)
+}
+
 /// Resolve sidebar width for a given terminal/window width.
 ///
 /// Priority: explicit config > synced (persisted resize) > default (10%).
@@ -347,7 +356,7 @@ fn resolve_width_for(config: &crate::config::Config, tw: u16, synced_width: Opti
     }
 
     if let Some(w) = synced_width
-        && !width_exceeds_defensive_max(w)
+        && !width_outside_defensive_bounds(w)
     {
         let max_w = tw.saturating_sub(10).max(1);
         return w.clamp(1, max_w);
@@ -1242,6 +1251,90 @@ fn read_sidebar_group_by(
     configured
 }
 
+pub(crate) fn parse_sidebar_display_mode(
+    raw: &str,
+) -> Result<crate::config::SidebarDisplayMode> {
+    match raw.trim().to_lowercase().as_str() {
+        "agents" | "agent" => Ok(crate::config::SidebarDisplayMode::Agents),
+        "sessions" | "session" => Ok(crate::config::SidebarDisplayMode::Sessions),
+        other => bail!("invalid sidebar mode {other:?}; expected agents or sessions"),
+    }
+}
+
+/// Set sidebar display mode from CLI. With no mode, toggles between agents and
+/// sessions. With `clear`, drops the runtime choice so config decides again.
+pub fn set_display_mode(mode: Option<&str>, clear: bool) -> Result<()> {
+    let mux = sidebar_mux()?;
+    let configured = crate::config::Config::load(None)
+        .map(|cfg| cfg.sidebar.mode())
+        .unwrap_or_default();
+
+    let new_mode = if clear {
+        None
+    } else {
+        match mode {
+            Some(m) => Some(parse_sidebar_display_mode(m)?),
+            None => Some(read_sidebar_display_mode(configured).toggle()),
+        }
+    };
+
+    if mux.name() == "zellij" {
+        session_state::update(&mux.instance_id(), |state| {
+            state.mode = new_mode.map(|mode| mode.as_str().to_string());
+        })?;
+    } else {
+        match new_mode {
+            Some(mode) => Cmd::new("tmux")
+                .args(&["set-option", "-g", "@workmux_sidebar_mode", mode.as_str()])
+                .run()?,
+            None => Cmd::new("tmux")
+                .args(&["set-option", "-gu", "@workmux_sidebar_mode"])
+                .run()?,
+        };
+    }
+
+    let store = crate::state::StateStore::new()?;
+    let mut settings = store.load_settings()?;
+    settings.sidebar_mode = new_mode.map(|mode| mode.as_str().to_string());
+    store.save_settings(&settings)?;
+
+    signal_daemon();
+    Ok(())
+}
+
+/// Display mode currently in effect: backend override, else persisted setting,
+/// else config file.
+pub(super) fn read_sidebar_display_mode(
+    configured: crate::config::SidebarDisplayMode,
+) -> crate::config::SidebarDisplayMode {
+    let mux = create_backend(detect_backend());
+    if mux.name() == "zellij" {
+        if let Ok(state) = session_state::read(&mux.instance_id())
+            && let Some(mode) = state.mode
+        {
+            return parse_sidebar_display_mode(&mode).unwrap_or(configured);
+        }
+    } else if mux.name() == "tmux"
+        && let Ok(output) = Cmd::new("tmux")
+            .args(&["show-option", "-gqv", "@workmux_sidebar_mode"])
+            .run_and_capture_stdout()
+    {
+        let trimmed = output.trim();
+        if !trimmed.is_empty() {
+            return parse_sidebar_display_mode(trimmed).unwrap_or(configured);
+        }
+    }
+
+    if let Ok(store) = crate::state::StateStore::new()
+        && let Ok(settings) = store.load_settings()
+        && let Some(ref mode) = settings.sidebar_mode
+    {
+        return parse_sidebar_display_mode(mode).unwrap_or(configured);
+    }
+
+    configured
+}
+
 fn current_listed_window_pane<'a>(
     panes: &'a [&str],
     current_pane_id: &'a str,
@@ -1306,6 +1399,43 @@ pub fn navigate(action: NavAction) -> Result<()> {
         .run_and_capture_stdout()
         .unwrap_or_default();
     let current_session = current_session.trim();
+
+    let configured_mode = crate::config::Config::load(None)
+        .map(|cfg| cfg.sidebar.mode())
+        .unwrap_or_default();
+    if read_sidebar_display_mode(configured_mode) == crate::config::SidebarDisplayMode::Sessions {
+        let mut sessions: Vec<String> = Cmd::new("tmux")
+            .args(&["list-sessions", "-F", "#{session_name}"])
+            .run_and_capture_stdout()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        sessions.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        if sessions.is_empty() {
+            anyhow::bail!("no tmux sessions found");
+        }
+        let current_idx = sessions.iter().position(|name| name == current_session);
+        let len = sessions.len();
+        let target_idx = match &action {
+            NavAction::Jump(n) => compute_nav_target(&action, current_idx, len)
+                .ok_or_else(|| anyhow::anyhow!("session {} out of range (1-{})", n, len))?,
+            _ => compute_nav_target(&action, current_idx, len)
+                .expect("len > 0 guarantees a result for Next/Prev"),
+        };
+        let target = format!("={}", sessions[target_idx]);
+        Cmd::new("tmux")
+            .args(&["switch-client", "-t", &target])
+            .run()?;
+        signal_daemon();
+        return Ok(());
+    }
 
     let agents_str = Cmd::new("tmux")
         .args(&["show-option", "-gqv", "@workmux_sidebar_agents"])
@@ -1561,11 +1691,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_width_preserves_narrow_synced_widths() {
+    fn resolve_width_recovers_collapsed_synced_widths() {
         let config = crate::config::Config::default();
-        for (width, expected) in [(0, 1), (1, 1), (8, 8)] {
-            assert_eq!(resolve_width_for(&config, 200, Some(width)), expected);
+        for width in [0, 1, 2, 9] {
+            assert_eq!(resolve_width_for(&config, 200, Some(width)), 25);
         }
+        assert_eq!(resolve_width_for(&config, 200, Some(10)), 10);
     }
 
     #[test]
@@ -1580,7 +1711,7 @@ mod tests {
     fn resolve_width_reserves_content_space_in_small_windows() {
         let config = crate::config::Config::default();
         for (window, expected) in [(18, 8), (15, 5), (11, 1), (10, 1), (0, 1)] {
-            assert_eq!(resolve_width_for(&config, window, Some(8)), expected);
+            assert_eq!(resolve_width_for(&config, window, Some(12)), expected);
         }
     }
 
@@ -1588,7 +1719,7 @@ mod tests {
     fn resolve_width_clamps_synced_to_window() {
         let config = crate::config::Config::default();
         assert_eq!(resolve_width_for(&config, 60, Some(80)), 50);
-        assert_eq!(resolve_width_for(&config, 200, Some(5)), 5);
+        assert_eq!(resolve_width_for(&config, 200, Some(10)), 10);
     }
 
     #[test]
@@ -1738,5 +1869,18 @@ mod tests {
             compute_nav_target(&NavAction::Next, current_idx, panes.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn parse_sidebar_display_mode_accepts_agents_and_sessions() {
+        assert_eq!(
+            super::parse_sidebar_display_mode("agents").unwrap(),
+            crate::config::SidebarDisplayMode::Agents
+        );
+        assert_eq!(
+            super::parse_sidebar_display_mode("Sessions").unwrap(),
+            crate::config::SidebarDisplayMode::Sessions
+        );
+        assert!(super::parse_sidebar_display_mode("invalid").is_err());
     }
 }

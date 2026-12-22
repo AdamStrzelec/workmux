@@ -40,6 +40,7 @@ Each agent row displays:
 | `V`     | Toggle rule-based views   |
 | `z`     | Toggle sleeping on agent  |
 | `t`     | Toggle grouping           |
+| `Tab`   | Toggle agents / sessions  |
 | `h`/`l` | Unfold/fold current group |
 | `s`     | Toggle the current fold   |
 | `S`     | Fold/unfold every group   |
@@ -68,6 +69,9 @@ cycles through all sessions by default:
 | `workmux sidebar group`         | Toggle grouping between grouped and flat             |
 | `workmux sidebar group <MODE>`  | Set grouping: `none`/`off`, `project` or `session`   |
 | `workmux sidebar group --clear` | Drop the runtime grouping and follow config again    |
+| `workmux sidebar mode`          | Toggle display mode between `agents` and `sessions`  |
+| `workmux sidebar mode <MODE>`   | Set display mode: `agents` or `sessions`             |
+| `workmux sidebar mode --clear`  | Drop the runtime mode and follow config again        |
 
 ### Example tmux keybindings
 
@@ -94,6 +98,7 @@ stale_after: 5h # dashboard and sidebar timeout; default: 1h
 
 sidebar:
   position: left # "left" (default) or "top"
+  mode: agents # "agents" (default) or "sessions" (all tmux sessions)
   width: 40 # left width in columns (default: "10%", clamped 25-50)
   # width: "15%"
   layout: tiles # left only: "compact" or "tiles" (default)

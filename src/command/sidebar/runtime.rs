@@ -468,6 +468,7 @@ fn handle_key_press(
         (KeyCode::Char('z'), _) => app.toggle_sleeping(),
         (KeyCode::Char('f'), _) => app.toggle_filter_mode(),
         (KeyCode::Char('t'), _) => app.toggle_grouping(),
+        (KeyCode::Tab, _) => app.toggle_display_mode(),
         (KeyCode::Char('s'), _) => app.toggle_selected_group(),
         (KeyCode::Char('S'), _) => app.toggle_all_groups(),
         (KeyCode::Char('?'), _) => {
@@ -647,5 +648,20 @@ mod tests {
 
         assert!(app.should_quit);
         assert_eq!(app.quit_reason.as_deref(), Some("confirmed user exit"));
+    }
+
+    #[test]
+    fn tab_toggles_between_agents_and_sessions_display_mode() {
+        let mut app = test_app();
+        assert_eq!(app.display_mode, crate::config::SidebarDisplayMode::Agents);
+
+        handle_key_press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            app.display_mode,
+            crate::config::SidebarDisplayMode::Sessions
+        );
+
+        handle_key_press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.display_mode, crate::config::SidebarDisplayMode::Agents);
     }
 }
