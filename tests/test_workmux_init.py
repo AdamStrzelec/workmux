@@ -36,21 +36,17 @@ def test_init_creates_config_file_on_success(
     assert "post_create:" in content
 
 
-def test_init_fails_if_config_exists(
-    mux_server: MuxEnvironment, workmux_exe_path: Path
-):
-    """Verifies `workmux init` fails if .workmux.yaml already exists."""
+def test_init_keeps_existing_config(mux_server: MuxEnvironment, workmux_exe_path: Path):
+    """Verifies `workmux init` succeeds and leaves an existing .workmux.yaml as is."""
     env = mux_server
     config_file_path = env.tmp_path / ".workmux.yaml"
     preexisting_content = "pre-existing content"
 
     config_file_path.write_text(preexisting_content)
 
-    with pytest.raises(subprocess.CalledProcessError) as exc_info:
-        env.run_command([str(workmux_exe_path), "init"])
+    result = env.run_command([str(workmux_exe_path), "init"])
 
-    assert exc_info.value.returncode != 0
-    assert ".workmux.yaml already exists" in exc_info.value.stderr
+    assert "Project already initialized" in result.stdout
     assert config_file_path.read_text() == preexisting_content
 
 

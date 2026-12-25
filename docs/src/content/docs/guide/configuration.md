@@ -115,24 +115,24 @@ Most options have sensible defaults. You only need to configure what you want to
 
 ### Basic options
 
-| Option             | Description                                                                            | Default                     |
-| ------------------ | -------------------------------------------------------------------------------------- | --------------------------- |
-| `main_branch`      | Branch to merge into                                                                   | Auto-detected               |
-| `base_branch`      | Default base ref for new worktrees, or `auto` for the effective main branch            | Current branch              |
-| `worktree_dir`     | Directory for worktrees (absolute or relative). Supports `~` and `{project}`.          | `<project>__worktrees/`     |
-| `nerdfont`         | Enable nerdfont icons (prompted on first run)                                          | Prompted                    |
-| `window_prefix`    | Override tmux window/session prefix. Supports `{project}`.                             | Icon or `wm-`               |
-| `window_placement` | New window/tab placement. See [window placement](#window-placement).                   | `after_current`             |
-| `agent`            | Default agent for `<agent>` placeholder                                                | `claude`                    |
-| `agents`           | Named agent commands (global-only). See [named agents](/guide/agents/#named-agents).   | `{}`                        |
-| `prompt_file_only` | Write prompt files without injecting into agent commands                               | `false`                     |
-| `merge_strategy`   | Default merge strategy (`merge`, `rebase`, `squash`)                                   | `merge`                     |
-| `merge_keep`       | Keep resources after `workmux merge` by default                                        | `false`                     |
-| `theme`            | Dashboard color scheme (see [themes](#themes))                                         | `default` (auto dark/light) |
-| `mode`             | Tmux mode (`window` or `session`). See [session mode](/guide/session-mode/).           | `window`                    |
-| `default_session`  | Session to return to when a workmux session closes (session mode)                      | Previous session            |
+| Option             | Description                                                                                                                                                               | Default                     |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `main_branch`      | Branch to merge into                                                                                                                                                      | Auto-detected               |
+| `base_branch`      | Default base ref for new worktrees, or `auto` for the effective main branch                                                                                               | Current branch              |
+| `worktree_dir`     | Directory for worktrees (absolute or relative). Supports `~` and `{project}`.                                                                                             | `<project>__worktrees/`     |
+| `nerdfont`         | Enable nerdfont icons (prompted on first run)                                                                                                                             | Prompted                    |
+| `window_prefix`    | Override tmux window/session prefix. Supports `{project}`.                                                                                                                | Icon or `wm-`               |
+| `window_placement` | New window/tab placement. See [window placement](#window-placement).                                                                                                      | `after_current`             |
+| `agent`            | Default agent for `<agent>` placeholder                                                                                                                                   | `claude`                    |
+| `agents`           | Named agent commands (global-only). See [named agents](/guide/agents/#named-agents).                                                                                      | `{}`                        |
+| `prompt_file_only` | Write prompt files without injecting into agent commands                                                                                                                  | `false`                     |
+| `merge_strategy`   | Default merge strategy (`merge`, `rebase`, `squash`)                                                                                                                      | `merge`                     |
+| `merge_keep`       | Keep resources after `workmux merge` by default                                                                                                                           | `false`                     |
+| `theme`            | Dashboard color scheme (see [themes](#themes))                                                                                                                            | `default` (auto dark/light) |
+| `mode`             | Tmux mode (`window` or `session`). See [session mode](/guide/session-mode/).                                                                                              | `window`                    |
+| `default_session`  | Session to return to when a workmux session closes (session mode)                                                                                                         | Previous session            |
 | `projects`         | List of extra repos for the dashboard project picker (`P`), or a mapping to [personal configs](#personal-project-settings), whose checkouts are listed too. Supports `~`. | None                        |
-| `placement`        | Where `workmux add` creates agents: `local` or a remote name. See [remotes](#remotes). | `local`                     |
+| `placement`        | Where `workmux add` creates agents: `local` or a remote name. See [remotes](#remotes).                                                                                    | `local`                     |
 
 Set `base_branch: auto` to create new branches from the effective main branch,
 regardless of the currently checked-out branch. Workmux uses configured
@@ -415,24 +415,24 @@ The `claude` section adds arguments to every Claude agent pane (`<agent>` or
 
 ```yaml
 claude:
-  model: opus                 # --model (opus/sonnet/haiku or any model name)
-  permission_mode: plan       # default | acceptEdits | plan | bypassPermissions
-  preset: git-no-commit       # none | read-only | no-git | git-no-commit | full | yolo
-  allowed_tools: [Read]       # --allowedTools, merged on top of the preset
+  model: opus # --model (opus/sonnet/haiku or any model name)
+  permission_mode: plan # default | acceptEdits | plan | bypassPermissions
+  preset: git-no-commit # none | read-only | no-git | git-no-commit | full | yolo
+  allowed_tools: [Read] # --allowedTools, merged on top of the preset
   disallowed_tools: [WebFetch] # --disallowedTools, merged on top of the preset
-  add_dirs: [../shared]       # --add-dir
+  add_dirs: [../shared] # --add-dir
   append_system_prompt: "Never push to main."
   extra_args: [--verbose]
-  resume_on_reopen: true      # resume the session saved on close (default true)
+  resume_on_reopen: true # resume the session saved on close (default true)
 ```
 
-| Preset          | Effect                                                                 |
-| --------------- | ---------------------------------------------------------------------- |
-| `read-only`     | allow `Read Grep Glob`, deny `Edit Write Bash`                         |
-| `no-git`        | deny `Bash(git:*) Bash(gh:*)`                                          |
-| `git-no-commit` | deny `Bash(git commit:*) Bash(git push:*) Bash(gh pr:*)`               |
-| `full`          | `--permission-mode acceptEdits` (unless `permission_mode` is set)      |
-| `yolo`          | `--dangerously-skip-permissions`                                       |
+| Preset          | Effect                                                            |
+| --------------- | ----------------------------------------------------------------- |
+| `read-only`     | allow `Read Grep Glob`, deny `Edit Write Bash`                    |
+| `no-git`        | deny `Bash(git:*) Bash(gh:*)`                                     |
+| `git-no-commit` | deny `Bash(git commit:*) Bash(git push:*) Bash(gh pr:*)`          |
+| `full`          | `--permission-mode acceptEdits` (unless `permission_mode` is set) |
+| `yolo`          | `--dangerously-skip-permissions`                                  |
 
 An explicit `allowed_tools` entry removes the same tool from the preset's deny
 list. The project section replaces the global one as a whole.
@@ -475,7 +475,7 @@ map form:
 
 ```yaml
 tools:
-  close_with_session: false   # default true
+  close_with_session: false # default true
   items:
     - { key: d, name: dev, command: npm run dev }
 ```

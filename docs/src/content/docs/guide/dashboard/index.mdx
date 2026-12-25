@@ -79,31 +79,31 @@ Agent jumps close the dashboard by default. See [`close_on_jump`](/guide/dashboa
 
 ## Keybindings (Worktrees view)
 
-| Key      | Action                                 |
-| -------- | -------------------------------------- |
-| `1`-`9`  | Quick jump to worktree index           |
-| `Tab`    | Switch to agents view                  |
-| `Enter`  | Jump to worktree (agent or mux window) |
-| `o`      | Open PR in browser                     |
-| `O`      | Open PR checks in browser              |
-| `a`      | Add worktree                           |
-| `Space`  | Shortcut menu                          |
-| `v`      | Select or deselect a worktree          |
-| `Esc`    | Clear selection                        |
-| `r`      | Remove selected or current worktree    |
+| Key      | Action                                                                           |
+| -------- | -------------------------------------------------------------------------------- |
+| `1`-`9`  | Quick jump to worktree index                                                     |
+| `Tab`    | Switch to agents view                                                            |
+| `Enter`  | Jump to worktree (agent or mux window)                                           |
+| `o`      | Open PR in browser                                                               |
+| `O`      | Open PR checks in browser                                                        |
+| `a`      | Add worktree                                                                     |
+| `Space`  | Shortcut menu                                                                    |
+| `v`      | Select or deselect a worktree                                                    |
+| `Esc`    | Clear selection                                                                  |
+| `r`      | Remove selected or current worktree                                              |
 | `c`      | Close mux window and its tool windows (keeps worktree; saves the Claude session) |
-| `R`      | Sweep (bulk remove merged/gone)        |
-| `s`      | Cycle sort mode                        |
-| `p`      | PR actions menu (see below)            |
-| `x`      | Run tools menu (see below)             |
-| `P`      | Switch project                         |
-| `C`      | Project config (tabs, worktree dir, tools, Claude) |
-| `/`      | Filter worktrees by name/branch        |
-| `j`/`k`  | Navigate up/down                       |
-| `T`      | Cycle theme                            |
-| `:`      | Open command palette                   |
-| `q`      | Quit                                   |
-| `Ctrl+c` | Quit (works from any view)             |
+| `R`      | Sweep (bulk remove merged/gone)                                                  |
+| `s`      | Cycle sort mode                                                                  |
+| `p`      | PR actions menu (see below)                                                      |
+| `x`      | Run tools menu (see below)                                                       |
+| `P`      | Switch project                                                                   |
+| `C`      | Project config (tabs, worktree dir, tools, Claude)                               |
+| `/`      | Filter worktrees by name/branch                                                  |
+| `j`/`k`  | Navigate up/down                                                                 |
+| `T`      | Cycle theme                                                                      |
+| `:`      | Open command palette                                                             |
+| `q`      | Quit                                                                             |
+| `Ctrl+c` | Quit (works from any view)                                                       |
 
 ### PR actions menu
 
@@ -112,14 +112,14 @@ commands it will run and waits for `y` before running them in the background.
 Entries that cannot run are dimmed with a short reason (no `gh`, no PR, PR not
 open, draft, conflicts, failing CI, PRs still loading).
 
-| Key       | Action                                                                     |
-| --------- | -------------------------------------------------------------------------- |
+| Key       | Action                                                                              |
+| --------- | ----------------------------------------------------------------------------------- |
 | `p`       | Push the branch (`git push -u origin`, no force); create a draft PR if none is open |
-| `d`       | Toggle the PR between draft and ready for review                           |
-| `m`       | Merge the PR (`gh pr merge --merge`)                                       |
-| `M`       | Merge the PR, then remove the worktree and local branch                    |
-| `c`       | Close the PR without merging                                               |
-| `h`/`Esc` | Back                                                                       |
+| `d`       | Toggle the PR between draft and ready for review                                    |
+| `m`       | Merge the PR (`gh pr merge --merge`)                                                |
+| `M`       | Merge the PR, then remove the worktree and local branch                             |
+| `c`       | Close the PR without merging                                                        |
+| `h`/`Esc` | Back                                                                                |
 
 New PRs target the worktree's base branch (set with `b`), or the default branch.
 

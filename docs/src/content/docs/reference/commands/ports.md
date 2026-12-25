@@ -13,10 +13,10 @@ workmux ports [--json] [--all]
 
 ## Options
 
-| Option   | Description                                                        |
-| -------- | ------------------------------------------------------------------ |
-| `--json` | Output as JSON                                                     |
-| `--all`  | Show every listener, not only those inside git worktrees or tmux   |
+| Option   | Description                                                      |
+| -------- | ---------------------------------------------------------------- |
+| `--json` | Output as JSON                                                   |
+| `--all`  | Show every listener, not only those inside git worktrees or tmux |
 
 ## Example
 
