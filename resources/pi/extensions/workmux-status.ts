@@ -34,6 +34,8 @@ function execWithPrompt(args: string[], prompt: PendingPrompt): Promise<number> 
 export default function (pi: ExtensionAPI) {
   let sessionActive = false;
   let parentWorking = false;
+  let parentAborted = false;
+  let dialog: "idle" | "active" | undefined;
   let activeCount: number | undefined;
   let unsubscribe: (() => void) | undefined;
   let writes = Promise.resolve();
@@ -67,7 +69,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   function reportActivity() {
-    return setStatus(isWorking() ? "working" : "done");
+    if (dialog) {
+      if (isWorking()) dialog = "active";
+      return setStatus("waiting");
+    }
+    return setStatus(isWorking() ? "working" : parentAborted ? "clear" : "done");
   }
 
   function latestAssistantWasAborted(ctx: ExtensionContext) {
@@ -92,11 +98,15 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     unsubscribe?.();
     sessionActive = false;
+    // RPC exposes UI callbacks but does not own an interactive pane.
+    if (!ctx.hasUI || ctx.mode === "rpc") return;
     await writes;
     activeCount = undefined;
+    dialog = undefined;
     lastStatus = undefined;
     pendingPrompt = undefined;
     parentWorking = !ctx.isIdle();
+    parentAborted = latestAssistantWasAborted(ctx);
     await pi.exec("workmux", ["register-agent"]).catch(() => {});
     sessionActive = true;
     unsubscribe = pi.events.on("suba:activity", (data) => {
@@ -116,24 +126,36 @@ export default function (pi: ExtensionAPI) {
     pendingPrompt = { text: event.text, cwd: ctx.cwd };
     // Steering and follow-up messages are handled inside the running agent
     // loop, which starts no new `agent_start`.
-    if (isWorking()) await setStatus("working");
+    if (isWorking()) await reportActivity();
   });
 
   pi.on("agent_start", async () => {
     if (!sessionActive) return;
     parentWorking = true;
-    await setStatus("working");
+    parentAborted = false;
+    await reportActivity();
   });
 
-  pi.on("agent_settled", async (_event, ctx) => {
+  pi.on("agent_settled", async (event, ctx) => {
     if (!sessionActive) return;
-    const wasAborted = latestAssistantWasAborted(ctx);
-    parentWorking = !ctx.isIdle() || wasAborted;
-    if (activeCount !== undefined) {
-      await reportActivity();
-    } else if (!wasAborted) {
-      await setStatus("done");
-    }
+    parentAborted = event.aborted ?? latestAssistantWasAborted(ctx);
+    parentWorking = !ctx.isIdle();
+    await reportActivity();
+  });
+
+  pi.on("ui_prompt_start", async () => {
+    if (!sessionActive) return;
+    dialog = "idle";
+    await reportActivity();
+  });
+
+  pi.on("ui_prompt_end", async () => {
+    if (!sessionActive || !dialog) return;
+    // A standalone dialog has no completed turn to announce.
+    const standalone = dialog === "idle";
+    dialog = undefined;
+    if (standalone) await setStatus("clear");
+    else await reportActivity();
   });
 
   pi.on("session_shutdown", async () => {
@@ -141,7 +163,11 @@ export default function (pi: ExtensionAPI) {
     unsubscribe = undefined;
     const wasActive = sessionActive;
     sessionActive = false;
-    if (wasActive && activeCount !== undefined) await setStatus("done");
+    if (wasActive && dialog) {
+      await setStatus("clear");
+    } else if (wasActive && activeCount !== undefined) {
+      await setStatus(parentAborted ? "clear" : "done");
+    }
     await writes;
   });
 }

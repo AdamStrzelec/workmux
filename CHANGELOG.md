@@ -22,6 +22,90 @@ editUrl: https://github.com/raine/workmux/edit/main/CHANGELOG.md
 <!-- skipped: v0.1.25 -->
 <!-- skipped: v0.1.8 -->
 
+## v0.1.290 (2026-12-21)
+
+**A note from the author**
+
+After 15 years of tmux, I've moved on, for now. I've been building [Chasm](https://github.com/raine/chasm), the spiritual successor to workmux. It's essentially what workmux would be if I had control over the multiplexer, the terminal and the agent UI.
+
+I've been using Chasm as my daily driver since December 11 and it's amazing. workmux is largely feature complete and since I'm no longer dogfooding it, I wouldn't expect many big new features going forward.
+
+- In the dashboard's Worktrees tab, press `Space` to select multiple clean worktrees and `r` to remove them together. The confirmation flags unmerged branches. Press `k` to keep all selected branches. ([#399](https://github.com/raine/workmux/issues/399))
+- Show GitLab merge request numbers and statuses in `workmux list --pr`. Use `--forge gitlab` for self-hosted instances. ([#397](https://github.com/raine/workmux/issues/397))
+- Rotate `workmux.log` at 10 MiB, keep one backup, and reduce log noise from frequent status checks. Set `log_level` in your global config to control verbosity. ([#402](https://github.com/raine/workmux/issues/402))
+- Pi 1.10.0 and later report waiting during extension dialogs, preventing `workmux send` from accidentally approving permission requests. Run `workmux setup` to update the Pi extension. ([#401](https://github.com/raine/workmux/issues/401))
+- Zellij 0.45 and later keep your current tab active when you use `add -b`, `open -b`, or `run` in another tab. On 0.44, workmux briefly switches tabs and tries to restore focus afterward. ([#400](https://github.com/raine/workmux/issues/400))
+
+## v0.1.289 (2026-12-18)
+
+- Add personal per-project configuration outside the repository. Use `projects` in your global config to share settings across all linked worktrees. See [personal project settings](https://workmux.dev/guide/configuration#personal-project-settings). ([#390](https://github.com/raine/workmux/issues/390))
+- Dashboard: Add an optional `window_name` column to `dashboard.agent_columns` to distinguish agents by their window names. ([#389](https://github.com/raine/workmux/pull/389))
+- Zellij: Insert new tabs right after the tab you ran the command from, like tmux, instead of at the end of the tab bar. `window_placement: rightmost` and `after:N` still append. ([#394](https://github.com/raine/workmux/issues/394))
+- Zellij: Fix `workmux capture` failing to capture the requested pane's output. ([#391](https://github.com/raine/workmux/issues/391))
+- Zellij: Fix session detection when running workmux outside Zellij.
+
+## v0.1.288 (2026-12-14)
+
+- Harden prompt handling when launching agents.
+- Harden shell sessions in container sandboxes.
+
+## v0.1.287 (2026-12-14)
+
+- Add `window_placement: after:N` to put new workmux windows right after a fixed tmux window index, so they land after a block of windows you keep at the start of the session. ([#382](https://github.com/raine/workmux/issues/382))
+- Add `workmux setup --yes` to run setup without a terminal or prompts, for scripts and tools like Nix/home-manager. It replaces locally edited bundled skills without asking. ([#386](https://github.com/raine/workmux/issues/386))
+- `workmux resurrect` now reopens the conversation each Claude Code or Codex pane was running, not the newest one in the worktree. It falls back to the old behavior if that conversation no longer exists. ([#380](https://github.com/raine/workmux/issues/380))
+- Make delta use the full width of the dashboard diff panel, so side-by-side diffs no longer stop at 80 columns or get cut off in narrow terminals. The width is set when the diff opens; reopen the diff after resizing the terminal. ([#384](https://github.com/raine/workmux/issues/384))
+- Fix agent status flipping to done mid-turn when the pane's agent runs another agent itself, such as `claude -p` or `codex exec` from a tool call.
+- Allow `workmux remove --keep-branch` on a worktree checked out on the main branch. ([#383](https://github.com/raine/workmux/issues/383))
+- jj: Stop refusing to remove or merge every workspace when the base branch history has immutable divergent commits. ([#387](https://github.com/raine/workmux/pull/387))
+- jj: Make `remove` and `rebase` work with workspaces created from a remote bookmark base such as `main@origin`. ([#387](https://github.com/raine/workmux/pull/387))
+
+## v0.1.286 (2026-12-01)
+
+- Perf: Make the dashboard, sidebar, and sidebar navigation faster on the Rex backend. ([#381](https://github.com/raine/workmux/pull/381))
+
+## v0.1.285 (2026-11-30)
+
+<!-- highlight: Jujutsu support -->
+
+- **New!** Use workmux with [jj](https://jj-vcs.github.io/jj/) in colocated repositories (jj 0.46 or newer). See the [jj guide](https://workmux.dev/guide/jj/) for setup and limitations. ([#59](https://github.com/raine/workmux/issues/59))
+- Add opt-in desktop notifications when an agent needs input or finishes, set with `notifications.desktop` in the global config. ([#378](https://github.com/raine/workmux/issues/378))
+- Add `workmux send --skill <name>` to invoke a skill in the target agent's own syntax, so the coordinator skill's merges work with Pi, Codex and OpenCode agents. ([#376](https://github.com/raine/workmux/issues/376))
+- Add `workmux skill show <name>` to print a bundled skill's instructions, so the worktree skill's `--merge` option works in agents that can't invoke the merge skill directly. ([#376](https://github.com/raine/workmux/issues/376))
+- Keep the dashboard selection at the same row after removing a worktree, instead of jumping back to the top.
+- Fix Rex commands failing with "REX_SESSION not set" on newer Rex versions. ([#372](https://github.com/raine/workmux/pull/372))
+- Preserve terminal colors in Rex dashboard previews. ([#371](https://github.com/raine/workmux/pull/371))
+- Fix `workmux shell` sometimes failing with "not in the window of a remote workspace" right after `workmux add --remote` or `workmux open`.
+
+## v0.1.284 (2026-11-21)
+
+- Make `workmux add -w` honor the prompt and agent choice, and move edits before hooks or agents start. Use it for one branch from the current commit, without `--base` or `--pr`. ([#367](https://github.com/raine/workmux/issues/367), [#368](https://github.com/raine/workmux/pull/368))
+- Keep staged edits staged during `add -w` and save a stash backup. `--patch` now leaves skipped hunks in place; unstage first and omit `-u`. ([#358](https://github.com/raine/workmux/issues/358), [#368](https://github.com/raine/workmux/pull/368))
+- Fix GitLab MR checkout with newer `glab` versions. ([#363](https://github.com/raine/workmux/pull/363))
+- Restore sandbox connectivity after temporary file descriptor exhaustion. ([#369](https://github.com/raine/workmux/pull/369))
+- Make the tmux sidebar highlight follow pane focus immediately. ([#364](https://github.com/raine/workmux/issues/364))
+- Restore sidebar updates after a quick tmux server restart. ([#366](https://github.com/raine/workmux/issues/366))
+- Stop headless Pi and oh-my-pi runs from changing the parent pane’s agent status.
+
+## v0.1.283 (2026-11-18)
+
+<!-- highlight: Rex support -->
+
+- **New!** Use [Rex](https://www.superlogical.com/rex) as a multiplexer backend. Experimental: see the [Rex guide](https://workmux.dev/guide/rex/) for setup and limitations. Thanks to [Amr Gawish](https://github.com/agawish) for contributing the backend. ([#344](https://github.com/raine/workmux/pull/344), [#345](https://github.com/raine/workmux/pull/345))
+- Add `--pr` support to `workmux add --headless`, including fork PRs. PR details now go to stderr rather than stdout in all modes.
+- Show working agents with no recent output or status updates as **Quiet** (`○`) in the sidebar, hiding the spinner and elapsed timer. The agent may still be running silently; its reported status stays unchanged.
+- Fix canceled Pi turns continuing to show as working after the agent becomes idle.
+- Fix agents in nested worktrees being attributed to the main worktree, causing missing resurrection entries, duplicate status counts, and commands targeting the wrong agent. ([#357](https://github.com/raine/workmux/issues/357))
+- Fix toggling named sidebar views on Zellij, and make sidebar navigation follow the agents shown in the current view.
+- Fix Zellij sidebars sending commands to unrelated tmux sessions.
+- Fix concurrent sidebar starts launching duplicate daemons.
+- Fix intermittent pane handshake timeouts when opening worktrees on WezTerm, kitty, Zellij, and Rex.
+
+## v0.1.282 (2026-11-10)
+
+- Fix `workmux remove` failing on detached worktrees. ([#354](https://github.com/raine/workmux/issues/354))
+- `{project}` now resolves to the repository name for bare repositories, such as `my-project/.bare` or `my-project.git`. See [project names and worktree paths](https://workmux.dev/guide/configuration#project-names-and-worktree-paths). ([#355](https://github.com/raine/workmux/issues/355))
+
 ## v0.1.281 (2026-11-08)
 
 - Add experimental Zellij support for the agent sidebar. See the [Zellij guide](https://workmux.dev/guide/zellij). ([#331](https://github.com/raine/workmux/pull/331))

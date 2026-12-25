@@ -38,8 +38,6 @@ pub enum Action {
     IncreasePreviewSize,
     DecreasePreviewSize,
     LoadWipDiff,
-    OpenRemoteGuide,
-    DismissRemoteTip,
     SendCommitDashboard,
     TriggerMergeDashboard,
     KillSelected,
@@ -69,6 +67,8 @@ pub enum Action {
     ExitPatchMode,
 
     // Shared (both tabs)
+    OpenTip,
+    DismissTip,
     OpenPr,
     OpenPrChecks,
     OpenInEditor,
@@ -77,6 +77,8 @@ pub enum Action {
     WorktreeNext,
     WorktreePrevious,
     WorktreeJumpToIndex(usize),
+    ToggleWorktreeMark,
+    ClearWorktreeMarks,
     RemoveSelectedWorktree,
     CloseSelectedWorktreeWindow,
     StartSweep,
@@ -263,12 +265,12 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
             app.kill_selected();
             false
         }
-        Action::OpenRemoteGuide => {
-            app.open_remote_guide();
+        Action::OpenTip => {
+            app.open_tip();
             false
         }
-        Action::DismissRemoteTip => {
-            app.dismiss_remote_tip();
+        Action::DismissTip => {
+            app.dismiss_tip();
             false
         }
 
@@ -303,6 +305,14 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::WorktreeJumpToIndex(idx) => {
             app.worktree_jump_to_index(idx);
+            false
+        }
+        Action::ToggleWorktreeMark => {
+            app.toggle_worktree_mark();
+            false
+        }
+        Action::ClearWorktreeMarks => {
+            app.marked.clear();
             false
         }
         Action::RemoveSelectedWorktree => {
@@ -729,7 +739,17 @@ fn palette_commands(ctx: Context, app: &App) -> Vec<PaletteCommand> {
                 action: Action::AddWorktree,
             },
             PaletteCommand {
-                label: "Remove worktree",
+                label: "Toggle selection",
+                key_hint: "v",
+                action: Action::ToggleWorktreeMark,
+            },
+            PaletteCommand {
+                label: "Clear selection",
+                key_hint: "Esc",
+                action: Action::ClearWorktreeMarks,
+            },
+            PaletteCommand {
+                label: "Remove selected worktrees",
                 key_hint: "r",
                 action: Action::RemoveSelectedWorktree,
             },

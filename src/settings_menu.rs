@@ -206,7 +206,7 @@ fn example_key(line: &str) -> Option<&str> {
 
 /// 1-based line of the active `key:` or its commented example, if any.
 pub fn find_key_line(text: &str, key: &str) -> Option<usize> {
-    let line_of = |f: &dyn Fn(&str) -> bool| text.lines().position(|l| f(l)).map(|i| i + 1);
+    let line_of = |f: &dyn Fn(&str) -> bool| text.lines().position(f).map(|i| i + 1);
     line_of(&|l| active_key(l) == Some(key)).or_else(|| line_of(&|l| example_key(l) == Some(key)))
 }
 

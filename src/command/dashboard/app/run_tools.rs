@@ -161,6 +161,7 @@ impl App {
                     name: &full,
                     cwd: path,
                     after_window: None,
+                    focus: true,
                 })?,
         };
         if !tool.command.trim().is_empty() {

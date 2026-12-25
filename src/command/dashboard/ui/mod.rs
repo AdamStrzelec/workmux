@@ -49,13 +49,6 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     app.terminal_area = f.area();
     error_modal::promote_status_error(app);
 
-    // Render either dashboard or diff view based on view mode
-    match &mut app.view_mode {
-        ViewMode::Dashboard => render_dashboard(f, app),
-        ViewMode::Diff(diff_view) => render_diff_view(f, diff_view, &app.palette),
-    }
-
-    // Render overlays on top
     let has_modal = app.sweep_progress.is_some()
         || app.show_help
         || app.show_key_menu
@@ -74,6 +67,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         || app.audit_view.is_some()
         || app.pending_settings.is_some()
         || app.error_modal.is_some();
+
+    match &mut app.view_mode {
+        ViewMode::Dashboard => render_dashboard(f, app, has_modal),
+        ViewMode::Diff(diff_view) => render_diff_view(f, diff_view, &app.palette),
+    }
 
     if has_modal {
         dim_buffer(f);

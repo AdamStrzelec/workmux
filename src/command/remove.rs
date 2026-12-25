@@ -220,9 +220,21 @@ fn remove_local(
     // 4. Safety checks: categorize candidates
     let mut uncommitted: Vec<String> = Vec::new();
     let mut unmerged: Vec<(String, String, String)> = Vec::new(); // (handle, branch, base)
-    let mut safe: Vec<String> = Vec::new();
+    let mut safe = Vec::new();
 
     for (handle, path, branch) in candidates {
+        if context.jj
+            && git::get_worktree_meta_in(
+                &handle,
+                crate::jj::BOOKMARK_META_KEY,
+                Some(&context.execution_dir),
+            )
+            .is_some()
+        {
+            crate::jj::check_removal(&path, &branch, keep_branch)?;
+            safe.push((handle, false));
+            continue;
+        }
         // Check uncommitted (blocking)
         if path.exists()
             && !git::has_missing_admin_dir(&path)
@@ -243,13 +255,14 @@ fn remove_local(
         // Check unmerged (promptable), only if configured and we're deleting the branch
         if confirm_unmerged
             && !keep_branch
+            && git::worktree_branch_in(&path, &context.execution_dir)?.is_some()
             && let Some(base) = is_unmerged(&branch)?
         {
             unmerged.push((handle, branch, base));
             continue;
         }
 
-        safe.push(handle);
+        safe.push((handle, true));
     }
 
     // 5. Handle blocking issues (uncommitted changes)
@@ -285,14 +298,13 @@ fn remove_local(
 
         // Add unmerged candidates to safe list for processing
         for (handle, _, _) in unmerged {
-            safe.push(handle);
+            safe.push((handle, true));
         }
     }
 
     // 7. Execute removal
-    for handle in safe {
-        // force=true because we already checked/prompted
-        remove_worktree(&handle, true, keep_branch)?;
+    for (handle, approved_git_deletion) in safe {
+        remove_worktree(&handle, approved_git_deletion, keep_branch)?;
     }
 
     Ok(())
@@ -429,6 +441,7 @@ struct BulkSkippedWorktree {
 struct BulkRemovableWorktree {
     branch: String,
     handle: String,
+    jj: bool,
 }
 
 struct BulkRemovalPlan {
@@ -509,6 +522,19 @@ fn collect_bulk_removal_plan(
             continue;
         }
 
+        let handle = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&branch)
+            .to_string();
+        let jj = git::get_worktree_meta(&handle, crate::jj::BOOKMARK_META_KEY).is_some();
+        if jj {
+            // The execution path checks the workspace against its target. Git's
+            // porcelain and branch heuristics can reject a clean jj workspace.
+            plan.to_remove
+                .push(BulkRemovableWorktree { branch, handle, jj });
+            continue;
+        }
         if !force && path.exists() && git::has_uncommitted_changes(&path)? {
             plan.skipped.push(BulkSkippedWorktree {
                 branch,
@@ -534,14 +560,8 @@ fn collect_bulk_removal_plan(
             }
         }
 
-        let handle = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&branch)
-            .to_string();
-
         plan.to_remove
-            .push(BulkRemovableWorktree { branch, handle });
+            .push(BulkRemovableWorktree { branch, handle, jj });
     }
 
     Ok(plan)
@@ -558,11 +578,12 @@ fn split_skipped_worktrees(skipped: &[BulkSkippedWorktree], reason: BulkSkipReas
 fn execute_bulk_removals(
     to_remove: &[BulkRemovableWorktree],
     keep_branch: bool,
+    force: bool,
 ) -> BulkRemovalSummary {
     let mut summary = BulkRemovalSummary::default();
 
     for worktree in to_remove {
-        match remove_worktree(&worktree.handle, true, keep_branch) {
+        match remove_worktree(&worktree.handle, force || !worktree.jj, keep_branch) {
             Ok(result) if result.cleanup_scheduled => summary.scheduled += 1,
             Ok(_) => summary.removed += 1,
             Err(error) => summary
@@ -608,8 +629,11 @@ fn run_bulk_removal(
         return Ok(());
     }
 
-    let summary = execute_bulk_removals(&plan.to_remove, keep_branch);
+    let summary = execute_bulk_removals(&plan.to_remove, keep_branch, force);
     report_removal_results(&summary);
+    if !summary.failed.is_empty() {
+        anyhow::bail!("Some worktrees could not be removed");
+    }
     Ok(())
 }
 
@@ -647,16 +671,15 @@ fn remove_worktree(
         .context("Failed to remove worktree")?;
 
     if !result.cleanup_scheduled {
-        if keep_branch {
-            println!(
-                "✓ Removed worktree '{}' (branch '{}' kept)",
-                handle, result.branch_removed
-            );
-        } else {
-            println!(
-                "✓ Removed worktree '{}' and branch '{}'",
-                handle, result.branch_removed
-            );
+        match result.branch_removed.as_deref() {
+            _ if context.jj => println!("✓ Removed workspace '{}'", handle),
+            Some(branch) if keep_branch => {
+                println!("✓ Removed worktree '{}' (branch '{}' kept)", handle, branch);
+            }
+            Some(branch) => {
+                println!("✓ Removed worktree '{}' and branch '{}'", handle, branch);
+            }
+            None => println!("✓ Removed worktree '{}'", handle),
         }
         io::stdout().flush()?;
     }

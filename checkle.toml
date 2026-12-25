@@ -13,7 +13,14 @@ command = ["ruff", "format", "tests", "--check", "--quiet"]
 [[check]]
 name = "unit-tests"
 mode = "cargo"
-command = ["cargo", "test", "--bin", "workmux", "--message-format=json"]
+command = ["bash", "-euc", '''
+args=(test --bin workmux --message-format=json)
+# check-ci checks tracked changes in the original checkout.
+if [[ ${RROUTE_SIDE-} == remote ]]; then
+    args+=(--locked)
+fi
+exec cargo "${args[@]}"
+''']
 
 [[check]]
 name = "status-plugin-tests"
@@ -39,7 +46,12 @@ command = ["bash", "-lc", "source tests/venv/bin/activate && pyright tests"]
 [[check]]
 name = "docs-check"
 mode = "auto"
-command = ["bash", "-lc", "cd docs && bun run format:check && node scripts/check-content.mjs"]
+command = ["bash", "-lc", '''
+if [[ ${RROUTE_SIDE-} == remote ]]; then
+    source tests/venv/bin/activate || exit
+fi
+cd docs && bun run format:check && node scripts/check-content.mjs
+''']
 
 [[group]]
 name = "all"

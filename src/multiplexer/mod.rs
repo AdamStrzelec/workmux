@@ -8,6 +8,7 @@ pub mod conversation;
 pub mod handle;
 pub mod handshake;
 pub mod kitty;
+pub mod rex;
 pub mod tmux;
 pub mod types;
 pub mod util;
@@ -159,6 +160,7 @@ pub trait Multiplexer: Send + Sync {
         match placement {
             WindowPlacement::AfterCurrent => self.current_window_id(),
             WindowPlacement::Rightmost => self.rightmost_window_id(),
+            WindowPlacement::AfterIndex(_) => Ok(None),
         }
     }
 
@@ -196,6 +198,15 @@ pub trait Multiplexer: Send + Sync {
 
     /// Get the working directory of the active pane in the current client's session
     fn get_client_active_pane_path(&self) -> Result<PathBuf>;
+
+    /// Like [`Self::get_client_active_pane_path`], reusing an existing live pane
+    /// snapshot when the backend can resolve the active pane from it.
+    fn client_active_pane_path_from(
+        &self,
+        _live_panes: &std::collections::HashMap<String, LivePaneInfo>,
+    ) -> Result<PathBuf> {
+        self.get_client_active_pane_path()
+    }
 
     // === Window/Tab Management ===
 
@@ -335,6 +346,12 @@ pub trait Multiplexer: Send + Sync {
 
     fn schedule_window_target_close(&self, target: &WindowTarget, delay: Duration) -> Result<()> {
         self.schedule_window_close(&target.full_name, delay)
+    }
+
+    /// Whether the backend supports session mode (`--mode session`), where
+    /// each worktree gets its own session.
+    fn supports_session_mode(&self) -> bool {
+        false
     }
 
     /// Whether the backend handles client navigation as part of session closure.
@@ -532,6 +549,12 @@ pub trait Multiplexer: Send + Sync {
     /// Capture the content of a pane
     fn capture_pane(&self, pane_id: &str, lines: u16) -> Option<String>;
 
+    /// Capture a pane whose live info the caller already observed, which
+    /// spares backends that would otherwise look the pane up first.
+    fn capture_pane_at(&self, pane_id: &str, _info: &LivePaneInfo, lines: u16) -> Option<String> {
+        self.capture_pane(pane_id, lines)
+    }
+
     /// Whether this backend supports preview capture efficiently.
     /// Defaults to true. Override to return false for backends where preview capture
     /// requires expensive operations (process spawning, temp files).
@@ -682,6 +705,8 @@ pub trait Multiplexer: Send + Sync {
         let mut zoom_pane_id: Option<String> = None;
         let mut pane_ids: Vec<String> = vec![initial_pane_id.to_string()];
         let shell = self.get_default_shell()?;
+        // One recorded conversation resumes in at most one pane.
+        let mut session_resumed = false;
 
         for (i, pane_config) in panes.iter().enumerate() {
             let is_first = i == 0;
@@ -734,14 +759,29 @@ pub trait Multiplexer: Send + Sync {
                 if let Some(selected_agent) = resolved.selected_agent.as_mut() {
                     match &options.resume_mode {
                         crate::multiplexer::types::ResumeMode::Continue => {
-                            let profile = selected_agent.profile;
-                            if let Some(flag) = profile.continue_flag() {
-                                selected_agent.command.append_args_fragment(flag);
+                            append_continue_flag(selected_agent);
+                        }
+                        crate::multiplexer::types::ResumeMode::Session { agent, id } => {
+                            let resume_args = (!session_resumed && selected_agent.kind() == agent)
+                                .then(|| {
+                                    crate::multiplexer::conversation::recorded_session_resume_args(
+                                        agent,
+                                        id,
+                                        working_dir,
+                                    )
+                                })
+                                .flatten();
+                            if let Some(resume_args) = resume_args {
+                                session_resumed = true;
+                                selected_agent.command.args.extend(resume_args);
                             } else {
-                                tracing::warn!(
-                                    agent = profile.name(),
-                                    "agent does not support --continue, flag ignored"
+                                tracing::info!(
+                                    agent = selected_agent.kind(),
+                                    recorded_agent = agent.as_str(),
+                                    session_id = id.as_str(),
+                                    "recorded conversation not resumable here, continuing latest"
                                 );
+                                append_continue_flag(selected_agent);
                             }
                         }
                         crate::multiplexer::types::ResumeMode::ForkSession(session_id) => {
@@ -979,6 +1019,15 @@ pub trait Multiplexer: Send + Sync {
         self.current_session()
     }
 
+    /// Like [`Self::client_session`], reusing an existing live pane snapshot
+    /// when the backend can resolve the session from it.
+    fn client_session_from(
+        &self,
+        _live_panes: &std::collections::HashMap<String, LivePaneInfo>,
+    ) -> Option<String> {
+        self.client_session()
+    }
+
     /// Get all window names across ALL sessions/workspaces.
     ///
     /// Default implementation returns same as get_all_window_names() (single session).
@@ -1042,6 +1091,30 @@ pub trait Multiplexer: Send + Sync {
         self.get_all_live_pane_info()
     }
 
+    /// Get live pane info for all panes together with the server's boot ID.
+    ///
+    /// Backends that receive both from a single query can override this to
+    /// avoid a second round-trip.
+    fn get_all_live_pane_info_with_boot_id(
+        &self,
+        strict_server_identity: bool,
+    ) -> Result<(
+        std::collections::HashMap<String, LivePaneInfo>,
+        Option<String>,
+    )> {
+        let live_panes = if strict_server_identity {
+            self.get_all_live_pane_info_strict()?
+        } else {
+            self.get_all_live_pane_info()?
+        };
+        let boot_id = if strict_server_identity {
+            self.server_boot_id()?
+        } else {
+            self.server_boot_id().unwrap_or(None)
+        };
+        Ok((live_panes, boot_id))
+    }
+
     /// Get the server's boot identifier for crash detection.
     ///
     /// Returns a stable identifier that changes when the multiplexer server restarts.
@@ -1089,7 +1162,8 @@ pub trait Multiplexer: Send + Sync {
 /// 3. `$WEZTERM_PANE` set → WezTerm
 /// 4. `$ZELLIJ`, `$ZELLIJ_PANE_ID`, or `$ZELLIJ_SESSION_NAME` set → Zellij
 /// 5. `$KITTY_WINDOW_ID` set → Kitty
-/// 6. None → defaults to tmux (for backward compatibility)
+/// 6. `$REX_BLOCK` set (and not empty) → Rex
+/// 7. None → defaults to tmux (for backward compatibility)
 ///
 /// This ordering ensures that running tmux inside kitty (or wezterm) correctly
 /// selects the innermost multiplexer.
@@ -1099,7 +1173,8 @@ pub fn detect_backend() -> BackendType {
             Ok(bt) => return bt,
             Err(_) => {
                 eprintln!(
-                    "workmux: invalid WORKMUX_BACKEND={val:?}, expected tmux|wezterm|kitty|zellij"
+                    "workmux: invalid WORKMUX_BACKEND={val:?}, expected {}",
+                    BackendType::expected_names()
                 );
             }
         }
@@ -1114,40 +1189,60 @@ pub fn detect_backend_strict() -> Result<BackendType> {
         && !value.trim().is_empty()
     {
         return value.parse().map_err(|_| {
-            anyhow!("invalid WORKMUX_BACKEND={value:?}, expected tmux|wezterm|kitty|zellij")
+            anyhow!(
+                "invalid WORKMUX_BACKEND={value:?}, expected {}",
+                BackendType::expected_names()
+            )
         });
     }
 
     Ok(detect_backend_from_environment())
 }
 
+/// Which multiplexers the environment says we are running inside.
+#[derive(Debug, Default, Clone, Copy)]
+struct BackendSignals {
+    tmux: bool,
+    wezterm: bool,
+    zellij: bool,
+    kitty: bool,
+    rex: bool,
+}
+
 fn detect_backend_from_environment() -> BackendType {
-    resolve_backend(
-        std::env::var("TMUX").is_ok(),
-        std::env::var("WEZTERM_PANE").is_ok(),
-        std::env::var("ZELLIJ").is_ok()
+    resolve_backend(BackendSignals {
+        tmux: std::env::var("TMUX").is_ok(),
+        wezterm: std::env::var("WEZTERM_PANE").is_ok(),
+        zellij: std::env::var("ZELLIJ").is_ok()
             || std::env::var("ZELLIJ_PANE_ID").is_ok()
             || std::env::var("ZELLIJ_SESSION_NAME").is_ok(),
-        std::env::var("KITTY_WINDOW_ID").is_ok(),
-    )
+        kitty: std::env::var("KITTY_WINDOW_ID").is_ok(),
+        rex: rex::in_rex_terminal(),
+    })
 }
 
 /// Pure auto-detection logic, separated for testability.
-fn resolve_backend(tmux: bool, wezterm: bool, zellij: bool, kitty: bool) -> BackendType {
-    if tmux {
+fn resolve_backend(signals: BackendSignals) -> BackendType {
+    if signals.tmux {
         return BackendType::Tmux;
     }
 
-    if wezterm {
+    if signals.wezterm {
         return BackendType::WezTerm;
     }
 
-    if zellij {
+    if signals.zellij {
         return BackendType::Zellij;
     }
 
-    if kitty {
+    if signals.kitty {
         return BackendType::Kitty;
+    }
+
+    // Last, because every terminal started from a Rex pane inherits
+    // REX_BLOCK: any other multiplexer seen here is nested inside Rex
+    if signals.rex {
+        return BackendType::Rex;
     }
 
     BackendType::Tmux
@@ -1160,6 +1255,7 @@ pub fn create_backend(backend_type: BackendType) -> Arc<dyn Multiplexer> {
         BackendType::WezTerm => Arc::new(wezterm::WezTermBackend::new()),
         BackendType::Kitty => Arc::new(kitty::KittyBackend::new()),
         BackendType::Zellij => Arc::new(zellij::ZellijBackend::new()),
+        BackendType::Rex => Arc::new(rex::RexBackend::new()),
     }
 }
 
@@ -1171,6 +1267,19 @@ pub fn create_backend_for_instance(
         BackendType::Tmux => Arc::new(TmuxBackend::for_socket(instance)),
         BackendType::Zellij => Arc::new(zellij::ZellijBackend::for_session(instance)),
         _ => create_backend(backend_type),
+    }
+}
+
+/// Append the agent's flag for resuming its latest conversation.
+fn append_continue_flag(selected_agent: &mut agent::SelectedAgent) {
+    let profile = selected_agent.profile;
+    if let Some(flag) = profile.continue_flag() {
+        selected_agent.command.append_args_fragment(flag);
+    } else {
+        tracing::warn!(
+            agent = profile.name(),
+            "agent does not support --continue, flag ignored"
+        );
     }
 }
 
@@ -1249,7 +1358,7 @@ mod tests {
     #[test]
     fn no_env_defaults_to_tmux() {
         assert_eq!(
-            resolve_backend(false, false, false, false),
+            resolve_backend(BackendSignals::default()),
             BackendType::Tmux
         );
     }
@@ -1257,7 +1366,10 @@ mod tests {
     #[test]
     fn tmux_only() {
         assert_eq!(
-            resolve_backend(true, false, false, false),
+            resolve_backend(BackendSignals {
+                tmux: true,
+                ..Default::default()
+            }),
             BackendType::Tmux
         );
     }
@@ -1265,7 +1377,10 @@ mod tests {
     #[test]
     fn wezterm_only() {
         assert_eq!(
-            resolve_backend(false, true, false, false),
+            resolve_backend(BackendSignals {
+                wezterm: true,
+                ..Default::default()
+            }),
             BackendType::WezTerm
         );
     }
@@ -1273,7 +1388,10 @@ mod tests {
     #[test]
     fn zellij_only() {
         assert_eq!(
-            resolve_backend(false, false, true, false),
+            resolve_backend(BackendSignals {
+                zellij: true,
+                ..Default::default()
+            }),
             BackendType::Zellij
         );
     }
@@ -1281,30 +1399,58 @@ mod tests {
     #[test]
     fn kitty_only() {
         assert_eq!(
-            resolve_backend(false, false, false, true),
+            resolve_backend(BackendSignals {
+                kitty: true,
+                ..Default::default()
+            }),
             BackendType::Kitty
         );
     }
 
     #[test]
     fn tmux_inside_kitty() {
-        assert_eq!(resolve_backend(true, false, false, true), BackendType::Tmux);
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                tmux: true,
+                kitty: true,
+                ..Default::default()
+            }),
+            BackendType::Tmux
+        );
     }
 
     #[test]
     fn tmux_inside_wezterm() {
-        assert_eq!(resolve_backend(true, true, false, false), BackendType::Tmux);
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                tmux: true,
+                wezterm: true,
+                ..Default::default()
+            }),
+            BackendType::Tmux
+        );
     }
 
     #[test]
     fn tmux_inside_zellij() {
-        assert_eq!(resolve_backend(true, false, true, false), BackendType::Tmux);
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                tmux: true,
+                zellij: true,
+                ..Default::default()
+            }),
+            BackendType::Tmux
+        );
     }
 
     #[test]
     fn wezterm_inside_kitty() {
         assert_eq!(
-            resolve_backend(false, true, false, true),
+            resolve_backend(BackendSignals {
+                wezterm: true,
+                kitty: true,
+                ..Default::default()
+            }),
             BackendType::WezTerm
         );
     }
@@ -1312,13 +1458,85 @@ mod tests {
     #[test]
     fn zellij_inside_kitty() {
         assert_eq!(
-            resolve_backend(false, false, true, true),
+            resolve_backend(BackendSignals {
+                zellij: true,
+                kitty: true,
+                ..Default::default()
+            }),
             BackendType::Zellij
         );
     }
 
     #[test]
     fn all_env_vars_set() {
-        assert_eq!(resolve_backend(true, true, true, true), BackendType::Tmux);
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                tmux: true,
+                wezterm: true,
+                zellij: true,
+                kitty: true,
+                ..Default::default()
+            }),
+            BackendType::Tmux
+        );
+    }
+
+    #[test]
+    fn wezterm_inside_rex() {
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                wezterm: true,
+                rex: true,
+                ..Default::default()
+            }),
+            BackendType::WezTerm
+        );
+    }
+
+    #[test]
+    fn kitty_inside_rex() {
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                kitty: true,
+                rex: true,
+                ..Default::default()
+            }),
+            BackendType::Kitty
+        );
+    }
+
+    #[test]
+    fn rex_only() {
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                rex: true,
+                ..Default::default()
+            }),
+            BackendType::Rex
+        );
+    }
+
+    #[test]
+    fn tmux_inside_rex() {
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                tmux: true,
+                rex: true,
+                ..Default::default()
+            }),
+            BackendType::Tmux
+        );
+    }
+
+    #[test]
+    fn zellij_inside_rex() {
+        assert_eq!(
+            resolve_backend(BackendSignals {
+                zellij: true,
+                rex: true,
+                ..Default::default()
+            }),
+            BackendType::Zellij
+        );
     }
 }

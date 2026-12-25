@@ -26,11 +26,11 @@ pub use agent_resolve::{
     resolve_worktree_agents_from_snapshot,
 };
 pub use cleanup::run_deferred_cleanup_worker;
-pub use create::{create, create_headless, create_with_changes, project_suffixed_handle};
-pub use list::{list, list_in};
+pub use create::{create, create_headless, project_suffixed_handle};
+pub use list::list_in;
 pub use merge::{MergeConflict, merge};
 pub use open::open;
-pub use remove::{fallback_worktree_path, remove, remove_quiet};
+pub use remove::{MarkedWorktree, fallback_worktree_path, remove, remove_quiet};
 pub use rename::rename;
 pub use setup::{
     prompt_file_name, provision_environment, resolve_pane_configuration,
@@ -39,4 +39,4 @@ pub use setup::{
 
 // Re-export commonly used types for convenience
 pub use context::{WorkflowContext, resolve_configured_base_branch};
-pub use types::{CreateArgs, SetupOptions};
+pub use types::{ChangeTransfer, CreateArgs, SetupOptions};

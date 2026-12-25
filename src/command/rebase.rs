@@ -25,8 +25,16 @@ pub fn run(name: Option<&str>) -> Result<()> {
             .context("Failed to determine the main branch")?
     };
 
+    let main_root = git::get_main_worktree_root_in(Some(&worktree_path))?;
+    let common_dir = git::get_git_common_dir_in(Some(&worktree_path))?;
+    let is_jj = crate::jj::detect(&main_root, &common_dir)?;
+    // jj can also rebase onto a remote bookmark base such as `main@origin`.
+    let base_exists = |base: &str| -> Result<bool> {
+        Ok(git::local_branch_exists_in(base, Some(&worktree_path))?
+            || (is_jj && crate::jj::base_exists(&worktree_path, base)?))
+    };
     let base_branch = match git::get_branch_base_in(&branch_to_rebase, Some(&worktree_path)) {
-        Ok(base) if git::local_branch_exists_in(&base, Some(&worktree_path))? => base,
+        Ok(base) if base_exists(&base)? => base,
         _ => main_branch,
     };
 
@@ -37,11 +45,16 @@ pub fn run(name: Option<&str>) -> Result<()> {
         ));
     }
 
-    if !git::local_branch_exists_in(&base_branch, Some(&worktree_path))? {
+    if !base_exists(&base_branch)? {
         return Err(anyhow!("Base branch '{}' does not exist", base_branch));
     }
 
     println!("Rebasing '{}' onto '{}'...", branch_to_rebase, base_branch);
+    if is_jj {
+        crate::jj::rebase_workspace(&worktree_path, &base_branch)?;
+        println!("✓ Rebased '{}' onto '{}'", branch_to_rebase, base_branch);
+        return Ok(());
+    }
     git::rebase_branch_onto_base(&worktree_path, &base_branch).with_context(|| {
         format!(
             "Rebase failed, likely due to conflicts.\n\n\

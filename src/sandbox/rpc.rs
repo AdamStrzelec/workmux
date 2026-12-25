@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::multiplexer::{AgentStatus, Multiplexer};
+use crate::sandbox::accept::AcceptErrors;
 use crate::sandbox::constant_time::constant_time_eq;
 
 // ── Protocol types ──────────────────────────────────────────────────────
@@ -297,6 +298,7 @@ impl RpcServer {
 
         let active = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
+            let mut accept_errors = AcceptErrors::new("RPC");
             for stream in self.listener.incoming() {
                 match stream {
                     Ok(stream) => {
@@ -317,8 +319,9 @@ impl RpcServer {
                         });
                     }
                     Err(e) => {
-                        debug!(error = %e, "RPC accept error, shutting down");
-                        break;
+                        if !accept_errors.backoff(&e) {
+                            break;
+                        }
                     }
                 }
             }
@@ -653,6 +656,7 @@ fn handle_set_status(status: &str, prompt: Option<&str>, ctx: &RpcContext) -> Rp
                     AgentStatus::Working,
                     prompt,
                 ),
+                None,
             );
             crate::command::sidebar::request_refresh_for(&*ctx.mux);
             return RpcResponse::Ok;
@@ -685,15 +689,18 @@ fn handle_set_status(status: &str, prompt: Option<&str>, ctx: &RpcContext) -> Rp
     match ctx.mux.set_status(&ctx.pane_id, &icon, auto_clear) {
         Ok(()) => {
             // Persist agent state to StateStore so the dashboard sees this agent
-            if let Some(agent_status) = agent_status {
-                crate::state::persist_agent_update(
+            if let Some(agent_status) = agent_status
+                && let Some(transition) = crate::state::persist_agent_update(
                     &*ctx.mux,
                     &ctx.pane_id,
                     Some(agent_status),
                     None,
                     None,
                     crate::command::set_window_status::prompt_update(config, agent_status, prompt),
-                );
+                    None,
+                )
+            {
+                crate::notifications::schedule_status(&config.notifications, &transition);
             }
             crate::command::sidebar::request_refresh_for(&*ctx.mux);
             RpcResponse::Ok
@@ -708,13 +715,14 @@ fn handle_set_title(title: &str, ctx: &RpcContext) -> RpcResponse {
     match ctx.mux.rename_window_at_pane(&ctx.pane_id, title) {
         Ok(_) => {
             // Persist title to StateStore so the dashboard sees it
-            crate::state::persist_agent_update(
+            let _ = crate::state::persist_agent_update(
                 &*ctx.mux,
                 &ctx.pane_id,
                 None,
                 Some(title.to_string()),
                 None,
                 crate::state::PromptUpdate::Keep,
+                None,
             );
             crate::command::sidebar::request_refresh_for(&*ctx.mux);
             RpcResponse::Ok
@@ -1462,6 +1470,40 @@ mod tests {
             RpcResponse::Ok => {}
             other => panic!("Expected Ok, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn rpc_keeps_accepting_after_running_out_of_file_descriptors() {
+        const TEST: &str =
+            "sandbox::rpc::tests::rpc_keeps_accepting_after_running_out_of_file_descriptors";
+        if !crate::test_support::is_isolated_child(TEST) {
+            let temp = tempfile::tempdir().unwrap();
+            crate::test_support::run_isolated_test_with_timeout(
+                TEST,
+                temp.path(),
+                &[],
+                std::time::Duration::from_secs(15),
+            );
+            return;
+        }
+
+        crate::test_support::set_soft_open_file_limit(128);
+        let (mut existing, port, token) = setup_test_server();
+        assert!(matches!(
+            existing.call(&RpcRequest::Heartbeat).unwrap(),
+            RpcResponse::Ok
+        ));
+        crate::test_support::exercise_accept_at_fd_limit(port);
+        assert!(matches!(
+            existing.call(&RpcRequest::Heartbeat).unwrap(),
+            RpcResponse::Ok
+        ));
+        let mut fresh = RpcClient::connect("127.0.0.1", port, &token).unwrap();
+        assert!(matches!(
+            fresh.call(&RpcRequest::Heartbeat).unwrap(),
+            RpcResponse::Ok
+        ));
+        println!("{}", crate::test_support::ISOLATED_TEST_CANARY);
     }
 
     #[test]

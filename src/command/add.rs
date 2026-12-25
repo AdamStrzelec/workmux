@@ -158,6 +158,10 @@ fn stdin_has_data(_stdin: &std::io::Stdin) -> Result<bool> {
 
 /// Check preconditions for the add command (git repo and multiplexer session).
 /// Returns Ok(()) if all preconditions are met, or an error listing all failures.
+fn is_jj_repo() -> Result<bool> {
+    crate::jj::detect(&git::get_main_worktree_root()?, &git::get_git_common_dir()?)
+}
+
 fn check_preconditions(headless: bool) -> Result<()> {
     let is_git = git::is_git_repo()?;
     let mux = create_backend(detect_backend());
@@ -173,7 +177,8 @@ fn check_preconditions(headless: bool) -> Result<()> {
         errors.push(format!("{} is not running.", mux.name()));
     }
     if !is_git {
-        errors.push("Current directory is not a git repository.".to_string());
+        let cwd = std::env::current_dir().unwrap_or_default();
+        errors.push(format!("{}.", crate::jj::not_a_git_repository_error(&cwd)));
     }
 
     // Add blank line before suggestions
@@ -230,6 +235,7 @@ struct HeadlessReceipt<'a> {
 fn run_headless(
     branch_name: Option<&str>,
     pr: Option<PrReference>,
+    forge: Option<Forge>,
     auto_name: bool,
     base: Option<&str>,
     name: Option<&str>,
@@ -249,9 +255,6 @@ fn run_headless(
 ) -> Result<()> {
     if crate::sandbox::guest::is_sandbox_guest() {
         bail!("--headless is not supported from inside a sandbox");
-    }
-    if pr.is_some() {
-        bail!("--pr cannot be used with --headless");
     }
     if auto_name {
         bail!("--auto-name cannot be used with --headless");
@@ -282,11 +285,18 @@ fn run_headless(
     }
 
     check_preconditions(true)?;
-    let branch_name = branch_name.context("A branch name is required with --headless")?;
+    let pr_checkout = pr
+        .map(|pr_reference| pr_reference.resolve(forge, branch_name, false))
+        .transpose()?;
+    let branch_name = match &pr_checkout {
+        Some(checkout) => checkout.local_branch.as_str(),
+        None => branch_name.context("A branch name is required with --headless")?,
+    };
     let (config, config_location) = config::Config::load_with_location(None, config_override)?;
     let mux = create_backend(detect_backend());
     let context = workflow::WorkflowContext::new(config, mux, config_location)?;
-    if let Some((candidate_remote, _)) = branch_name.split_once('/')
+    if pr_checkout.is_none()
+        && let Some((candidate_remote, _)) = branch_name.split_once('/')
         && git::remote_exists_in(candidate_remote, Some(&context.execution_dir))?
     {
         bail!(
@@ -295,12 +305,17 @@ fn run_headless(
         );
     }
     let handle = crate::naming::derive_handle(branch_name, name, &context.config)?;
-    let configured_base = if base.is_none() {
+    // A PR checkout targets the PR's base branch, so the configured base
+    // branch does not apply.
+    let configured_base = if base.is_none() && pr_checkout.is_none() {
         workflow::resolve_configured_base_branch(&context.config, &context.execution_dir)?
     } else {
         None
     };
-    let resolved_base = base.or(configured_base.as_deref());
+    let resolved_base = match &pr_checkout {
+        Some(checkout) => checkout.base_branch.as_deref(),
+        None => base.or(configured_base.as_deref()),
+    };
     let options = SetupOptions::new(!setup.no_hooks, !setup.no_file_ops, false);
 
     if !json {
@@ -317,8 +332,10 @@ fn run_headless(
             branch_name,
             handle: &handle,
             base_branch: resolved_base,
-            remote_branch: None,
-            checkout_ref: None,
+            remote_branch: pr_checkout
+                .as_ref()
+                .map(|checkout| checkout.remote_branch.as_str()),
+            checkout_ref: pr_checkout.as_ref().map(|checkout| checkout.checkout_ref),
             prompt: None,
             options,
             mode_override: None,
@@ -326,6 +343,7 @@ fn run_headless(
             is_explicit_name: name.is_some(),
             prompt_file_only: false,
             fork_source: None,
+            rescue: None,
         },
         json,
     )
@@ -419,6 +437,20 @@ pub fn run(
     config_override: Option<&std::path::Path>,
     remote: Option<RemoteSpec>,
 ) -> Result<()> {
+    if rescue.with_changes {
+        if base.is_some() {
+            bail!(
+                "--with-changes cannot be used with --base: the moved changes are relative to \
+                 the current HEAD, so the new branch always starts from it"
+            );
+        }
+        if pr.is_some() {
+            bail!(
+                "--with-changes cannot be used with --pr: the moved changes are relative to \
+                 the current HEAD, not to the pull request"
+            );
+        }
+    }
     if let Some(spec) = &remote {
         check_remote_options(
             spec,
@@ -443,6 +475,7 @@ pub fn run(
         return run_headless(
             branch_name,
             pr,
+            forge,
             auto_name,
             base,
             name.as_deref(),
@@ -595,6 +628,16 @@ pub fn run(
     // Detect stdin input early
     let stdin_lines = read_stdin_lines()?;
     let has_stdin = !stdin_lines.is_empty();
+    if rescue.with_changes {
+        if has_stdin {
+            bail!(
+                "--with-changes creates a single worktree and cannot be used with branch names \
+                 piped from stdin"
+            );
+        }
+        // Fail before the prompt editor or branch-name generation runs.
+        preflight_change_transfer(&rescue, if auto_name { None } else { branch_name })?;
+    }
 
     // Determine if we're in explicit multi-worktree mode (before loading prompt)
     let is_explicit_multi =
@@ -643,6 +686,12 @@ pub fn run(
                 (generated, Some(prompt), None, false)
             }
         } else if let Some(pr_reference) = pr {
+            if is_jj_repo()? {
+                bail!(
+                    "Creating a workspace from a pull request is not supported in jj repositories. \
+                     Fetch with 'jj git fetch' and use --base <bookmark>@<remote> instead."
+                );
+            }
             let result = pr_reference.resolve(forge, branch_name, dry_run)?;
             checkout_ref = Some(result.checkout_ref);
             pr_base_branch = result.base_branch;
@@ -725,38 +774,6 @@ pub fn run(
         }
     }
 
-    // Handle rescue flow early if requested
-    if rescue.with_changes && !dry_run {
-        let (mut rescue_config, rescue_location) = config::Config::load_with_location(
-            multi.agent.first().map(|s| s.as_str()),
-            config_override,
-        )?;
-        if sandbox_override {
-            rescue_config.sandbox.enabled = Some(true);
-        }
-        if rescue_config.sandbox.is_enabled() {
-            crate::sandbox::notice::show_once();
-        }
-        if let Some(layout_name) = &layout {
-            resolve_layout(&mut rescue_config, layout_name)?;
-        }
-        let mux = create_backend(detect_backend());
-        let rescue_context = workflow::WorkflowContext::new(rescue_config, mux, rescue_location)?;
-        // Derive handle for rescue flow (uses config for naming strategy/prefix)
-        let handle =
-            crate::naming::derive_handle(branch_name, name.as_deref(), &rescue_context.config)?;
-        if handle_rescue_flow(
-            branch_name,
-            &handle,
-            &rescue,
-            &rescue_context,
-            options.clone(),
-            wait,
-        )? {
-            return Ok(());
-        }
-    }
-
     // Use preloaded prompt (from auto-name) OR load it now (standard flow)
     let prompt_template = if let Some(p) = preloaded_prompt {
         Some(p)
@@ -789,6 +806,13 @@ pub fn run(
         .and_then(|d| d.meta.foreach.as_ref())
         .is_some();
 
+    if has_foreach_in_prompt && rescue.with_changes {
+        bail!(
+            "--with-changes creates a single worktree and cannot be used with a prompt that \
+             declares 'foreach' in its frontmatter"
+        );
+    }
+
     if has_foreach_in_prompt && !multi.agent.is_empty() {
         return Err(anyhow!(
             "Cannot use --agent when 'foreach' is defined in the prompt frontmatter. \
@@ -805,9 +829,12 @@ pub fn run(
     // interfere with remote/fork branch detection.
     let (remote_branch, template_base_name) = if let Some(ref pr_remote) = remote_branch_for_pr {
         (Some(pr_remote.clone()), branch_name.to_string())
-    } else if auto_name {
+    } else if auto_name || rescue.with_changes {
+        // Moved changes always start from the current HEAD, never from a remote branch.
         (None, branch_name.to_string())
-    } else if dry_run {
+    } else if dry_run || is_jj_repo()? {
+        // jj repositories reject remote branches when creating the workspace,
+        // so detect them without fetching.
         detect_remote_branch_dry_run(branch_name, cli_base)?
     } else {
         detect_remote_branch(branch_name, cli_base)?
@@ -882,53 +909,59 @@ pub fn run(
         fork_source,
         config_override,
         remote: remote.as_ref(),
+        rescue: rescue.with_changes.then_some(&rescue),
     };
     plan.execute()
 }
 
-/// Handle the rescue flow (--with-changes).
-/// Returns Ok(true) if rescue flow was handled, Ok(false) if normal flow should continue.
-fn handle_rescue_flow(
-    branch_name: &str,
-    handle: &str,
-    rescue: &RescueArgs,
-    context: &workflow::WorkflowContext,
-    options: SetupOptions,
-    wait: bool,
+/// Check that `--with-changes` has something to move and, when the branch name is already
+/// known, that the branch is new. `create` repeats the branch check authoritatively.
+fn preflight_change_transfer(rescue: &RescueArgs, branch_name: Option<&str>) -> Result<()> {
+    let source = std::env::current_dir().context("Failed to get current directory")?;
+    let has_tracked = git::has_tracked_changes(&source)?;
+    let has_untracked = rescue.include_untracked && git::has_untracked_files(&source)?;
+    if !has_tracked && !has_untracked {
+        return Err(match branch_name {
+            Some(branch) => anyhow!(
+                "No uncommitted changes to move. Use 'workmux add {}' to create a clean worktree.",
+                branch
+            ),
+            None => anyhow!("No uncommitted changes to move."),
+        });
+    }
+    if let Some(branch) = branch_name
+        && git::branch_exists(branch)?
+    {
+        bail!("Branch '{}' already exists.", branch);
+    }
+    Ok(())
+}
+
+/// Whether the source worktree still has changes after a transfer. Worktrees that workmux
+/// keeps inside the repository directory (e.g. `.worktrees/`) are not changes.
+fn source_has_unmoved_changes(
+    source: &std::path::Path,
+    worktree_base: &std::path::Path,
 ) -> Result<bool> {
-    if !rescue.with_changes {
-        return Ok(false);
+    if git::has_tracked_changes(source)? {
+        return Ok(true);
     }
+    let worktree_base = worktree_base
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_base.to_path_buf());
+    Ok(git::untracked_paths(source)?
+        .iter()
+        .any(|path| !path.starts_with(&worktree_base)))
+}
 
-    let result = workflow::create_with_changes(
-        branch_name,
-        handle,
-        rescue.include_untracked,
-        rescue.patch,
-        context,
-        options,
-    )
-    .context("Failed to move uncommitted changes")?;
-
-    println!(
-        "✓ Moved uncommitted changes to new worktree for branch '{}'\n  Worktree: {}\n  Original worktree is now clean",
-        result.branch_name,
-        result.worktree_path.display()
-    );
-
-    if wait {
-        if result.mode == MuxMode::Session {
-            context
-                .mux
-                .wait_until_session_closed(&result.mux_target_full_name)?;
-        } else {
-            context
-                .mux
-                .wait_until_windows_closed(std::slice::from_ref(&result.mux_target_full_name))?;
-        }
+/// Describe what `--with-changes` moves, for the dry-run plan.
+fn describe_transfer(rescue: &RescueArgs) -> &'static str {
+    // --patch conflicts with --include-untracked at the CLI.
+    match (rescue.patch, rescue.include_untracked) {
+        (true, _) => "selected hunks",
+        (false, true) => "tracked changes and untracked files",
+        (false, false) => "tracked changes",
     }
-
-    Ok(true)
 }
 
 /// Determine the effective foreach matrix from CLI, stdin, or frontmatter.
@@ -1024,6 +1057,8 @@ struct CreationPlan<'a> {
     fork_source: Option<crate::workflow::types::ForkSource>,
     config_override: Option<&'a std::path::Path>,
     remote: Option<&'a RemoteSpec>,
+    /// `--with-changes`: move uncommitted changes from the current worktree
+    rescue: Option<&'a RescueArgs>,
 }
 
 impl<'a> CreationPlan<'a> {
@@ -1156,7 +1191,11 @@ impl<'a> CreationPlan<'a> {
             // Create a WorkflowContext for this spec's config (reuse shared mux)
             let location = config_location.clone();
             let context = workflow::WorkflowContext::new(config, mux.clone(), config_location)?;
-            let configured_base = if self.resolved_base.is_none() && self.remote_branch.is_none() {
+            // Moved changes are relative to the current HEAD, so a configured base is ignored.
+            let configured_base = if self.resolved_base.is_none()
+                && self.remote_branch.is_none()
+                && self.rescue.is_none()
+            {
                 workflow::resolve_configured_base_branch(&context.config, &context.execution_dir)?
             } else {
                 None
@@ -1172,6 +1211,7 @@ impl<'a> CreationPlan<'a> {
                     self.remote_branch,
                     &self.options,
                     self.explicit_name.is_some(),
+                    self.rescue,
                 )?;
                 continue;
             }
@@ -1262,6 +1302,11 @@ impl<'a> CreationPlan<'a> {
                     is_explicit_name: self.explicit_name.is_some(),
                     prompt_file_only: self.prompt_file_only,
                     fork_source: fork_for_spec,
+                    rescue: self.rescue.map(|rescue| workflow::ChangeTransfer {
+                        source: context.execution_dir.clone(),
+                        include_untracked: rescue.include_untracked,
+                        patch: rescue.patch,
+                    }),
                 },
             )
             .with_context(|| {
@@ -1295,6 +1340,17 @@ impl<'a> CreationPlan<'a> {
                 println!("  Base: {}", base);
             }
             println!("  Worktree: {}", result.worktree_path.display());
+            if self.rescue.is_some() {
+                let source = &context.execution_dir;
+                println!("✓ Moved uncommitted changes from {}", source.display());
+                // Report what is actually left: --patch and a missing -u leave changes behind.
+                let worktree_base = context.worktree_base_dir()?;
+                if source_has_unmoved_changes(source, &worktree_base)? {
+                    println!("  Changes that were not moved remain in the original worktree");
+                } else {
+                    println!("  Original worktree is now clean");
+                }
+            }
         }
 
         for target in remote_wait_targets {
@@ -1319,6 +1375,7 @@ impl<'a> CreationPlan<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_dry_run(
     context: &workflow::WorkflowContext,
     branch_name: &str,
@@ -1327,6 +1384,7 @@ fn print_dry_run(
     remote_branch: Option<&str>,
     options: &SetupOptions,
     is_explicit_name: bool,
+    rescue: Option<&RescueArgs>,
 ) -> Result<()> {
     if context.config.panes.is_some() && context.config.windows.is_some() {
         bail!("Cannot specify both 'panes' and 'windows' in configuration.");
@@ -1350,6 +1408,8 @@ fn print_dry_run(
         "existing branch".to_string()
     } else if let Some(base) = base_branch.filter(|base| !base.trim().is_empty()) {
         base.to_string()
+    } else if context.jj {
+        crate::jj::default_base(&context.execution_dir)?
     } else {
         git::get_current_branch_in(&context.execution_dir)
             .context("Failed to determine the current branch to use as the base")?
@@ -1375,6 +1435,13 @@ fn print_dry_run(
     );
     if is_explicit_name {
         println!("Handle:   {}", handle);
+    }
+    if let Some(rescue) = rescue {
+        println!(
+            "Changes:  move {} from {}",
+            describe_transfer(rescue),
+            context.execution_dir.display()
+        );
     }
 
     println!("\nFiles to copy or symlink:");
@@ -1589,5 +1656,51 @@ mod agent_validation_tests {
         let mut config = config("workmux-nonexistent-agent-938472");
         config.sandbox.enabled = Some(true);
         assert!(validate_agent_executable(&config).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod change_transfer_tests {
+    use super::*;
+    use crate::test_support::{init_repo, run_git};
+
+    #[test]
+    fn worktrees_inside_the_repository_are_not_unmoved_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let repo = repo.canonicalize().unwrap();
+        let base = repo.join(".worktrees");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "foo",
+                base.join("foo").to_str().unwrap(),
+            ],
+        );
+
+        assert!(!source_has_unmoved_changes(&repo, &base).unwrap());
+
+        std::fs::write(repo.join("left.txt"), "left\n").unwrap();
+        assert!(source_has_unmoved_changes(&repo, &base).unwrap());
+        std::fs::remove_file(repo.join("left.txt")).unwrap();
+
+        std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+        assert!(source_has_unmoved_changes(&repo, &base).unwrap());
+        run_git(&repo, &["checkout", "--", "README.md"]);
+
+        // Run from a subdirectory: untracked files at the root still count.
+        let sub = repo.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("kept.txt"), "kept\n").unwrap();
+        run_git(&repo, &["add", "sub/kept.txt"]);
+        run_git(&repo, &["commit", "-qm", "sub"]);
+        std::fs::write(repo.join("left.txt"), "left\n").unwrap();
+        assert!(source_has_unmoved_changes(&sub, &base).unwrap());
     }
 }

@@ -989,15 +989,18 @@ fn run_shell_container(exec: bool, command: Vec<String>, config: &Config) -> Res
             );
         }
 
+        let exec_args =
+            sandbox::build_container_exec_args(*container_runtime, container_name, &shell_cmd);
+
         debug!(
             runtime = runtime_bin,
             container = container_name.as_str(),
-            cmd = shell_cmd,
+            args = ?exec_args,
             "exec into container"
         );
 
         let status = Command::new(runtime_bin)
-            .args(["exec", "-it", container_name, "bash", "-c", &shell_cmd])
+            .args(&exec_args)
             .status()
             .with_context(|| format!("Failed to exec into container {}", container_name))?;
 
@@ -1013,6 +1016,7 @@ fn run_shell_container(exec: bool, command: Vec<String>, config: &Config) -> Res
         let proxy = if network_deny {
             let allowed = config.sandbox.network.allowed_domain_rules();
             let max_connections = config.sandbox.network.max_connections();
+            NetworkProxy::raise_open_file_limit();
             let proxy = NetworkProxy::bind(&allowed, max_connections)?;
             let proxy_port = proxy.port();
             let proxy_token = proxy.token().to_string();

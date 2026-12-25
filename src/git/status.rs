@@ -73,6 +73,27 @@ pub fn has_untracked_files(worktree_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Untracked, non-ignored paths of the whole worktree as absolute paths, even when
+/// `worktree_path` is a subdirectory. A nested repository or worktree is listed once, as
+/// its directory.
+pub fn untracked_paths(worktree_path: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let top_level = bg_git()
+        .workdir(worktree_path)
+        .args(&["rev-parse", "--show-toplevel"])
+        .run_and_capture_stdout()?;
+    // Porcelain paths are relative to the top level, whatever the cwd.
+    let output = bg_git()
+        .workdir(worktree_path)
+        .args(&["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .run()?;
+    let top_level = Path::new(&top_level);
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("?? "))
+        .map(|path| top_level.join(path.trim_end_matches('/')))
+        .collect())
+}
+
 fn git_diff_has_changes(worktree_path: &Path, args: &[&str]) -> Result<bool> {
     let mut command = super::pinned_git(worktree_path)?;
     command.arg("--no-optional-locks");
@@ -286,6 +307,16 @@ fn observe_status(bytes: &[u8]) -> Result<Observation> {
     Ok(observation)
 }
 
+/// Bookmark recorded for a jj workspace, whose worktree is always detached.
+fn workspace_bookmark(root: &Path) -> Option<String> {
+    let handle = root.file_name()?.to_str()?;
+    let key = format!("workmux.worktree.{handle}.{}", crate::jj::BOOKMARK_META_KEY);
+    let output = super::status_cache::output(root, &["config", "--local", "--get", &key]).ok()?;
+    let bookmark = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !bookmark.is_empty() && root.join(".git").is_file())
+        .then_some(bookmark)
+}
+
 fn predict_conflict(path: &Path, base: &str, head: &str) -> Result<bool> {
     let mut command = super::pinned_git(path)?;
     let status = command
@@ -456,9 +487,10 @@ fn collect_status(
         cached_at: now,
         ..Default::default()
     };
-    let Some(branch) = observation.branch else {
+    let Some(branch) = observation.branch.or_else(|| workspace_bookmark(&root)) else {
         return status;
     };
+    status.branch = Some(branch.clone());
     let dependencies = cache.as_ref().and_then(|cache| {
         Dependencies::observe(
             identity,

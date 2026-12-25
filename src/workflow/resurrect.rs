@@ -7,11 +7,12 @@ use tracing::info;
 use crate::config::{self, MuxMode};
 use crate::git;
 use crate::multiplexer::Multiplexer;
+use crate::multiplexer::types::ResumeMode;
 #[cfg(test)]
 use crate::state::PaneKey;
 use crate::state::store::RecoveryAgentChoice;
 use crate::state::{AgentState, AgentStateSource, ResurrectionAgentState, StateStore};
-use crate::util::canon_or_self;
+use crate::util::{canon_or_self, owning_worktree};
 
 #[derive(Debug)]
 pub enum ResurrectAction {
@@ -27,6 +28,8 @@ pub struct ResurrectCandidate {
     pub stale_sources: Vec<AgentStateSource>,
     pub mode: MuxMode,
     pub agent: Option<String>,
+    /// Conversation `agent` reported in the pane it was chosen from.
+    pub agent_session_id: Option<String>,
 }
 
 /// A remote workspace whose local window the previous server had.
@@ -57,6 +60,20 @@ fn update_selected_agent(selected: &mut Option<RecoveryAgentChoice>, agent: &Age
         .is_none_or(|current| candidate.preferred_over(current))
     {
         *selected = Some(candidate);
+    }
+}
+
+impl ResurrectCandidate {
+    /// How the restored agent pane resumes: the recorded conversation when
+    /// there is one, otherwise the agent's latest conversation.
+    pub fn resume_mode(&self) -> ResumeMode {
+        match (&self.agent, &self.agent_session_id) {
+            (Some(agent), Some(id)) => ResumeMode::Session {
+                agent: agent.clone(),
+                id: id.clone(),
+            },
+            _ => ResumeMode::Continue,
+        }
     }
 }
 
@@ -127,9 +144,8 @@ pub fn plan(store: &StateStore, mux: &dyn Multiplexer) -> Result<ResurrectPlan> 
 
         // Find matching worktree using descendant path matching
         // (agent workdir may be a subdirectory of the worktree root)
-        let matched = wt_map
-            .iter()
-            .find(|(canon_wt, _)| canon_agent == *canon_wt || canon_agent.starts_with(canon_wt));
+        let owner = owning_worktree(&canon_agent, wt_map.iter().map(|(path, _)| path));
+        let matched = owner.and_then(|owner| wt_map.iter().find(|(path, _)| path == owner));
 
         match matched {
             Some((_canon_wt, handle)) if !git::get_worktree_attachment(handle).manages_mux() => {
@@ -204,13 +220,17 @@ pub fn plan(store: &StateStore, mux: &dyn Multiplexer) -> Result<ResurrectPlan> 
             }
         };
 
-        let agent = agent.map(|choice| choice.command);
+        let (agent, agent_session_id) = match agent {
+            Some(choice) => (Some(choice.command), choice.session_id),
+            None => (None, None),
+        };
 
         info!(
             handle,
             action = ?action,
             mode = ?mode,
             agent = agent.as_deref(),
+            agent_session_id = agent_session_id.as_deref(),
             pane_count = pane_keys.len(),
             "resurrect:plan determined action for handle"
         );
@@ -221,6 +241,7 @@ pub fn plan(store: &StateStore, mux: &dyn Multiplexer) -> Result<ResurrectPlan> 
             stale_sources: pane_keys,
             mode,
             agent,
+            agent_session_id,
         });
     }
 
@@ -306,6 +327,8 @@ mod tests {
             agent_session_id: None,
             prompt: None,
             remote: None,
+            status_token: None,
+            owner: None,
         }
     }
 
@@ -366,5 +389,52 @@ mod tests {
             selected.map(|choice| choice.command),
             Some("pi".to_string())
         );
+    }
+
+    #[test]
+    fn update_selected_agent_keeps_session_id_with_chosen_agent() {
+        let mut older = test_agent_state("claude", None, 10);
+        older.agent_session_id = Some("older-session".to_string());
+        let mut newer = test_agent_state("codex", None, 20);
+        newer.agent_session_id = Some("newer-session".to_string());
+        let mut selected = None;
+
+        update_selected_agent(&mut selected, &newer);
+        update_selected_agent(&mut selected, &older);
+
+        let selected = selected.unwrap();
+        assert_eq!(selected.command, "codex");
+        assert_eq!(selected.session_id.as_deref(), Some("newer-session"));
+    }
+
+    fn candidate(agent: Option<&str>, session_id: Option<&str>) -> ResurrectCandidate {
+        ResurrectCandidate {
+            handle: "feature".to_string(),
+            action: ResurrectAction::Restore,
+            stale_sources: Vec::new(),
+            mode: MuxMode::Window,
+            agent: agent.map(str::to_string),
+            agent_session_id: session_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resume_mode_uses_recorded_session() {
+        assert_eq!(
+            candidate(Some("claude"), Some("abc")).resume_mode(),
+            ResumeMode::Session {
+                agent: "claude".to_string(),
+                id: "abc".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn resume_mode_continues_without_recorded_session_or_agent() {
+        assert_eq!(
+            candidate(Some("claude"), None).resume_mode(),
+            ResumeMode::Continue
+        );
+        assert_eq!(candidate(None, None).resume_mode(), ResumeMode::Continue);
     }
 }

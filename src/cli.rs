@@ -280,6 +280,21 @@ enum Commands {
         ws_id: String,
         id: String,
     },
+    #[command(name = "_notify-status", hide = true)]
+    NotifyStatus {
+        #[arg(long)]
+        backend: String,
+        #[arg(long, allow_hyphen_values = true)]
+        instance: String,
+        #[arg(long, allow_hyphen_values = true)]
+        pane: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long, value_enum)]
+        event: crate::notifications::DesktopEvent,
+        #[arg(long)]
+        delay_ms: u64,
+    },
     #[command(name = "_deferred-cleanup", hide = true)]
     DeferredCleanup {
         #[arg(long, allow_hyphen_values = true)]
@@ -569,9 +584,13 @@ enum Commands {
     /// List all worktrees
     #[command(visible_alias = "ls")]
     List {
-        /// Show PR status for each worktree (requires gh CLI)
+        /// Show GitHub PR (gh) or GitLab MR (glab) status for each worktree
         #[arg(long)]
         pr: bool,
+
+        /// Forge for --pr (detects gitlab.com per repository, otherwise GitHub)
+        #[arg(long, value_enum, requires = "pr")]
+        forge: Option<Forge>,
 
         /// Output as JSON
         #[arg(long)]
@@ -600,20 +619,27 @@ enum Commands {
     /// those by pane ID. Failures print a stable error name and exit with
     /// its code: agent_waiting (3), ambiguous_target (4), agent_not_found
     /// (5), send_stalled (6), agent_gone (7), agent_status_unknown (8),
-    /// timeout (124).
+    /// skill_unsupported (9), timeout (124).
     Send {
         /// Worktree name (supports cross-project with project:handle
         /// syntax), or an agent's pane ID
         #[arg(value_parser = AgentTargetParser::new())]
         name: String,
 
-        /// Text to send (reads from --file or stdin if omitted)
+        /// Text to send (reads from --file or stdin if omitted); with
+        /// --skill, the skill's arguments
         #[arg(conflicts_with = "file")]
         text: Option<String>,
 
         /// Read prompt from file
-        #[arg(short, long, conflicts_with = "text")]
+        #[arg(short, long, conflicts_with_all = ["text", "skill"])]
         file: Option<String>,
+
+        /// Invoke the skill NAME in the agent's own syntax: /NAME in Claude
+        /// Code, Gemini, and OpenCode, /skill:NAME in Pi and Oh My Pi, $NAME
+        /// in Codex. Other agents are refused (skill_unsupported)
+        #[arg(long, value_name = "NAME", value_parser = parse_skill_name)]
+        skill: Option<String>,
 
         /// Confirm the agent acted on the prompt, then wait for an --until
         /// status. An agent that was not working must show activity within
@@ -902,6 +928,10 @@ enum Commands {
         /// Only install skills
         #[arg(long)]
         skills: bool,
+        /// Run without prompting: install everything and replace locally
+        /// modified bundled skills. Works without a terminal.
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Remove agent status tracking hooks, skills, and cache/state dirs
@@ -921,9 +951,9 @@ enum Commands {
     /// Update workmux to the latest version
     Update,
 
-    /// Control a live agent status sidebar in tmux or Zellij
+    /// Control a live agent status sidebar in tmux, Zellij or Rex
     Sidebar {
-        /// Scope tmux to this session; Zellij is always scoped to its current session
+        /// Scope tmux or Rex to this session; Zellij is always scoped to its current session
         #[arg(short = 's', long)]
         session: bool,
 
@@ -992,6 +1022,12 @@ enum Commands {
     Claude {
         #[command(subcommand)]
         command: ClaudeCommands,
+    },
+
+    /// Bundled skills
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
     },
 
     /// Manage sandbox settings
@@ -1148,6 +1184,37 @@ enum ClaudeCommands {
     Prune,
 }
 
+#[derive(Subcommand)]
+enum SkillCommands {
+    /// Print a bundled skill's instructions, for an agent to follow
+    ///
+    /// Works in any agent, whatever its skill syntax, and regardless of
+    /// whether the skill is installed or allows model invocation. A
+    /// customized installed copy takes precedence over the bundled one.
+    Show {
+        /// Skill name (merge, rebase, worktree, coordinator, open-pr, workmux)
+        name: String,
+
+        /// Arguments, substituted for $ARGUMENTS in the skill
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+/// A skill name as agents name skill directories: letters, digits, `-`,
+/// `_`, and `:` for plugin namespaces.
+fn parse_skill_name(name: &str) -> std::result::Result<String, String> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'));
+    if valid {
+        Ok(name.to_string())
+    } else {
+        Err("a skill name has only letters, digits, '-', '_', and ':'".to_string())
+    }
+}
+
 fn is_headless_add(cmd: &Commands) -> bool {
     matches!(cmd, Commands::Add { headless: true, .. })
 }
@@ -1281,6 +1348,23 @@ pub fn run() -> Result<()> {
     let remotes_configured = !cfg.remotes.is_empty();
 
     let result = match cli.command {
+        Commands::NotifyStatus {
+            backend,
+            instance,
+            pane,
+            token,
+            event,
+            delay_ms,
+        } => crate::notifications::run_status_worker(
+            crate::state::PaneKey {
+                backend,
+                instance,
+                pane_id: pane,
+            },
+            &token,
+            event,
+            std::time::Duration::from_millis(delay_ms),
+        ),
         Commands::DeferredCleanup {
             worktree_path,
             branch_name,
@@ -1459,10 +1543,11 @@ pub fn run() -> Result<()> {
         }
         Commands::List {
             pr,
+            forge,
             json,
             all,
             filter,
-        } => command::list::run(pr, json, all, &filter),
+        } => command::list::run(pr, forge, json, all, &filter),
         Commands::Path { name } => {
             reject_remote("path", [&name])?;
             command::path::run(&name)
@@ -1471,6 +1556,7 @@ pub fn run() -> Result<()> {
             name,
             text,
             file,
+            skill,
             wait,
             until,
             timeout,
@@ -1490,7 +1576,17 @@ pub fn run() -> Result<()> {
             } else {
                 None
             };
-            command::send::run(&name, text.as_deref(), file.as_deref(), wait)
+            let content = match &skill {
+                Some(skill) => command::send::Content::Skill {
+                    name: skill,
+                    args: text.as_deref().unwrap_or(""),
+                },
+                None => command::send::Content::Text {
+                    text: text.as_deref(),
+                    file: file.as_deref(),
+                },
+            };
+            command::send::run(&name, content, wait)
         }
         Commands::Shell { name, host } => command::shell::run(name.as_deref(), host),
         Commands::Capture { name, lines } => command::capture::run(&name, lines),
@@ -1578,7 +1674,7 @@ pub fn run() -> Result<()> {
             force,
             ..
         } => crate::config::Config::init(worktree_dir.as_deref(), force),
-        Commands::Setup { hooks, skills } => command::setup::run(hooks, skills),
+        Commands::Setup { hooks, skills, yes } => command::setup::run(hooks, skills, yes),
         Commands::Uninstall { dry_run } => command::uninstall::run(dry_run),
         Commands::Docs => command::docs::run(),
         Commands::Changelog => command::changelog::run(),
@@ -1624,7 +1720,7 @@ pub fn run() -> Result<()> {
                 command::sidebar::navigate(command::sidebar::NavAction::Jump(index as usize))
             }
             Some(SidebarAction::View { mode }) => {
-                command::sidebar::view::set_enabled(mode.as_deref())
+                command::sidebar::set_views_enabled(mode.as_deref())
             }
             Some(SidebarAction::Filter { mode }) => {
                 command::sidebar::set_filter_mode(mode.as_deref())
@@ -1662,6 +1758,12 @@ pub fn run() -> Result<()> {
         Commands::Config(args) => command::config::run(args),
         Commands::Claude { command } => match command {
             ClaudeCommands::Prune => prune_claude_config(),
+        },
+        Commands::Skill { command } => match command {
+            SkillCommands::Show { name, args } => {
+                print!("{}", crate::skills::instructions(&name, &args.join(" "))?);
+                Ok(())
+            }
         },
         Commands::Sandbox(args) => command::sandbox::run(args),
         Commands::Remote(args) => command::remote::run(args),
@@ -1947,6 +2049,12 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn list_forge_requires_pr() {
+        assert!(Cli::try_parse_from(["wm", "list", "--forge", "gitlab"]).is_err());
+        assert!(Cli::try_parse_from(["wm", "list", "--pr", "--forge", "github"]).is_ok());
     }
 
     #[test]

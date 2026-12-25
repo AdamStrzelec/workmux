@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "workmux"
-version = "0.1.281"
+version = "0.1.290"
 dependencies = [
  "ansi-to-tui",
  "anyhow",

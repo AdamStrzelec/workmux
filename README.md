@@ -79,6 +79,27 @@ backends.</sub></sup>
 [introduction blog post](https://raine.dev/blog/introduction-to-workmux/) for a
 quick overview.
 
+> [!NOTE]
+> *"Build on your terminal setup instead of yet another agentic GUI that won't
+> exist next year."*
+>
+> — me, a few paragraphs below
+>
+> Well, turns out that I've now moved on from tmux after 15 years and I don't
+> use workmux anymore.
+>
+> I've been recently building [Chasm](https://github.com/raine/chasm), a native,
+> GPUI-based coding agent workspace with a built-in terminal multiplexer. It
+> keeps the worktree workflow from workmux, but everything is more streamlined
+> and integrated, since the agents, terminals and worktrees are all managed in
+> one app. It's essentially what workmux would be if I had control over the
+> multiplexer, the terminal and the agent UI.
+>
+> I killed my tmux server on December 11, 2026 and have been using Chasm as my
+> daily driver ever since.
+>
+> [Why I left tmux](https://github.com/raine/chasm#bro-why-leave-tmux-my-tmux-pain-points)
+
 ![workmux screenshot](https://raw.githubusercontent.com/raine/workmux/refs/heads/main/meta/screenshot_20260329_165534.webp)
 
 <a href="https://aventasks.dev/">
@@ -294,10 +315,12 @@ For manual installation, see
 
 ## Configuration
 
-workmux uses a two-level configuration system:
+workmux loads settings in order of increasing priority.
 
 - **Global** (`~/.config/workmux/config.yaml`): Personal defaults for all
   projects
+- **[Personal project](https://workmux.dev/guide/configuration/#personal-project-settings)**
+  (optional) — a file outside the repository shared by its worktrees
 - **Project** (`.workmux.yaml`): Project-specific overrides
 
 Project settings override global settings. When you run workmux from a
@@ -367,7 +390,7 @@ customize.
 | `window_prefix`    | Prefix for tmux window/session names. Supports `{project}`.                                           | `wm-`                       |
 | `mode`             | Tmux mode (`window` or `session`)                                                                     | `window`                    |
 | `default_session`  | Session to return to when a workmux session closes (session mode)                                     | Previous session            |
-| `window_placement` | New tmux window placement (`after_current` or `rightmost`)                                            | `after_current`             |
+| `window_placement` | New window/tab placement (`after_current`, `rightmost`, or `after:N`)                                 | `after_current`             |
 | `agent`            | Default agent for `<agent>` placeholder                                                               | `claude`                    |
 | `agents`         | Named agent commands ([docs](https://workmux.dev/guide/agents#named-agents), global-only)       | `{}`                        |
 | `merge_strategy`           | Default merge strategy (`merge`, `rebase`, `squash`)                                                  | `merge`                     |
@@ -681,7 +704,7 @@ alias wm='workmux'
 - [`resurrect`](#workmux-resurrect) - Restore worktree windows after a crash
 - [`path`](#workmux-path-name) - Get the filesystem path of a worktree
 - [`dashboard`](#workmux-dashboard) - Show TUI dashboard of all active agents
-- [`sidebar`](#workmux-sidebar) - Toggle a compact agent status sidebar in tmux or Zellij
+- [`sidebar`](#workmux-sidebar) - Toggle a compact agent status sidebar in tmux, Zellij or Rex
 - [`reap-agents`](#workmux-reap-agents) - Exit tracked agent processes older than a threshold
 - [`config edit`](#workmux-config-edit) - Edit the global configuration file
 - [`init`](#workmux-init) - Generate configuration file
@@ -728,12 +751,13 @@ immediately. If the branch doesn't exist, it will be created automatically.
   optional when `placement` names a remote or only one is configured. Put the
   branch name first: `workmux add my-branch --remote`.
 - `--local`: Create the workspace locally even when `placement` names a remote.
-- `-w, --with-changes`: Move uncommitted changes from the current worktree to
-  the new worktree, then reset the original worktree to a clean state. Useful
-  when you've started working on main and want to move your branches to a new
-  worktree.
-- `--patch`: Interactively select which changes to move (requires
-  `--with-changes`). Opens an interactive prompt for selecting hunks to stash.
+- `-w, --with-changes`: Move uncommitted changes from the current worktree into
+  the new worktree. The new branch starts from the current HEAD, and prompt and
+  agent options apply as usual. If the changes cannot be applied, the new
+  worktree is removed and the changes are restored.
+- `--patch`: Interactively select which hunks to move (requires
+  `--with-changes`, can't be combined with `-u`). Hunks you leave out stay in
+  the current worktree.
 - `-u, --include-untracked`: Also move untracked files (requires
   `--with-changes`). By default, only staged and modified tracked files are
   moved.
@@ -827,8 +851,12 @@ sessions, windows, panes, layouts, or pane commands. The JSON receipt includes
 Headless worktrees persist until removed with `workmux remove <handle>`. A later
 `workmux open <handle>` attaches a workmux-managed multiplexer target. Headless
 branch arguments are local branch names; remote branch syntax is rejected.
-Prompt, rescue, multi-worktree, sandbox, wait, dry-run, and mux-specific options
-are not accepted with `--headless`.
+`--pr <number|url>` checks out a pull or merge request the same way as without
+`--headless`: the PR's head branch becomes the local branch unless a branch
+name is given, and the PR's target branch is the base. PR details print to
+stderr, so `--json` stdout contains only the receipt. Prompt, rescue,
+multi-worktree, sandbox, wait, dry-run, and mux-specific options are not
+accepted with `--headless`.
 
 #### Examples
 
@@ -888,7 +916,20 @@ workmux add fix/bug --with-changes
 
 # Interactively select which changes to move
 workmux add feature/partial --with-changes --patch
+
+# Move the changes and hand them to an agent with a prompt
+workmux add feature/new-thing -w -u -p "Finish the login form and add tests"
 ```
+
+`--with-changes` creates a single worktree from the current HEAD, so it can't be
+combined with `--base`, `--pr`, `--count`, `--foreach`, several `--agent` flags,
+branch names piped from stdin, or a prompt whose frontmatter declares `foreach`.
+The changes are applied after file copies and symlinks and before `post_create`
+hooks and the agent start, so both see them. If they can't be applied, the new
+worktree and branch are removed and workmux tries to restore the changes in the
+current worktree. Staged changes stay staged. Use `--patch` only when nothing
+is staged. Each transfer keeps a backup in `git stash list`; if restoration
+conflicts, use the reported commit ID to recover in a clean worktree.
 
 ##### AI agent prompts
 
@@ -2046,8 +2087,9 @@ bind C-t run-shell "workmux sidebar"
 
 Then press `prefix + Ctrl-t` to toggle the sidebar.
 
-> **Note:** Zellij sidebar support is experimental. See the
-> [Zellij guide](https://workmux.dev/guide/zellij/#sidebar) for its behavior and
+> **Note:** Zellij and Rex sidebar support is experimental. See the
+> [Zellij guide](https://workmux.dev/guide/zellij/#sidebar) and the
+> [Rex guide](https://workmux.dev/guide/rex/#sidebar) for their behavior and
 > limitations.
 
 ---
@@ -2470,7 +2512,7 @@ which window is selected when the session opens.
 
 ### Limitations
 
-- **tmux only**: Session mode is currently only supported for the tmux backend.
+- **tmux and Rex only**: Session mode is currently only supported for the tmux and Rex backends.
 - **No duplicates**: Unlike window mode which supports opening multiple windows
   for the same worktree (`-2`, `-3` suffixes), session mode creates one session
   per worktree.
@@ -2956,11 +2998,14 @@ alternative terminal multiplexers:
   configuration.
 - **[Zellij](https://workmux.dev/guide/zellij)** (experimental) - For
   users who prefer Zellij. Detected automatically via `$ZELLIJ`.
+- **[Rex](https://workmux.dev/guide/rex)** (experimental) - For users of
+  the Rex multiplexer. Detected automatically via `$REX_BLOCK`.
 
 workmux auto-detects the backend from environment variables (`$TMUX`,
-`$WEZTERM_PANE`, `$KITTY_WINDOW_ID`, or `$ZELLIJ`). Session-specific variables
-are checked first, so running tmux inside kitty correctly selects the tmux
-backend. Set `$WORKMUX_BACKEND` to override detection.
+`$WEZTERM_PANE`, `$ZELLIJ`, `$KITTY_WINDOW_ID`, or `$REX_BLOCK`).
+Session-specific variables are checked first, so running tmux inside kitty or
+Rex correctly selects the tmux backend. Set `$WORKMUX_BACKEND` to override
+detection.
 
 ## Inspiration and related tools
 

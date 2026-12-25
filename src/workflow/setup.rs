@@ -25,6 +25,33 @@ pub struct ProvisionedEnvironment {
     pub post_create_hooks_run: usize,
 }
 
+/// Copies and symlinks the configured files into a new worktree, plus CLAUDE.local.md.
+///
+/// Does nothing when `options.run_file_ops` is false.
+pub fn apply_file_operations(
+    options: &super::types::SetupOptions,
+    worktree_path: &Path,
+    project_root: &Path,
+    config: &config::Config,
+) -> Result<()> {
+    if !options.run_file_ops {
+        return Ok(());
+    }
+    let effective_working_dir = options.working_dir.as_deref().unwrap_or(worktree_path);
+    let file_ops_source = options.config_root.as_deref().unwrap_or(project_root);
+
+    let files = crate::symlinks::with_selected(&config.files, file_ops_source);
+    handle_file_operations(file_ops_source, effective_working_dir, &files)
+        .context("Failed to perform file operations")?;
+    symlink_claude_local_md(file_ops_source, effective_working_dir)
+        .context("Failed to auto-symlink CLAUDE.local.md")?;
+    debug!(
+        worktree = %effective_working_dir.display(),
+        "apply_file_operations:file operations applied"
+    );
+    Ok(())
+}
+
 pub fn provision_environment(
     branch_name: &str,
     handle: &str,
@@ -35,19 +62,8 @@ pub fn provision_environment(
     hook_output: cmd::ShellOutput,
 ) -> Result<ProvisionedEnvironment> {
     let effective_working_dir = options.working_dir.as_deref().unwrap_or(worktree_path);
-    let file_ops_source = options.config_root.as_deref().unwrap_or(project_root);
 
-    if options.run_file_ops {
-        let files = crate::symlinks::with_selected(&config.files, file_ops_source);
-        handle_file_operations(file_ops_source, effective_working_dir, &files)
-            .context("Failed to perform file operations")?;
-        symlink_claude_local_md(file_ops_source, effective_working_dir)
-            .context("Failed to auto-symlink CLAUDE.local.md")?;
-        debug!(
-            branch = branch_name,
-            "provision_environment:file operations applied"
-        );
-    }
+    apply_file_operations(options, worktree_path, project_root, config)?;
 
     let mut hooks_run = 0;
     if options.run_hooks
@@ -231,6 +247,7 @@ pub fn setup_environment(
                     name: target_window_name,
                     cwd: effective_working_dir,
                     after_window: insertion_target,
+                    focus: options.focus_window,
                 })
                 .context("Failed to create window")?
             };
@@ -510,10 +527,28 @@ pub fn resolve_pane_configuration(
     panes
 }
 
+/// Sanitize a branch name for use in a prompt filename.
+///
+/// Preserves ASCII alphanumerics, `-`, `_`, and `.` so common branch names
+/// remain readable and predictable while replacing path separators, whitespace,
+/// quotes, and all shell metacharacters with `-`.
+pub fn sanitize_branch_for_filename(branch_name: &str) -> String {
+    branch_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 /// Name of the file `write_prompt_file` writes under a worktree's
 /// `.workmux/` for `branch_name`.
 pub fn prompt_file_name(branch_name: &str) -> String {
-    format!("PROMPT-{}.md", branch_name.replace(['/', '\\', ':'], "-"))
+    format!("PROMPT-{}.md", sanitize_branch_for_filename(branch_name))
 }
 
 /// Write a prompt file for agent consumption.
@@ -535,9 +570,7 @@ pub fn write_prompt_file(
             .with_context(|| format!("Failed to read prompt file '{}'", path.display()))?,
     };
 
-    // Sanitize branch name: replace path separators with dashes to avoid
-    // interpreting slashes as directory separators (e.g., "feature/foo" -> "feature-foo")
-    let safe_branch_name = branch_name.replace(['/', '\\', ':'], "-");
+    let safe_branch_name = sanitize_branch_for_filename(branch_name);
 
     let prompt_path = if let Some(dir) = working_dir {
         // Write to .workmux/ inside the worktree so it's accessible in container sandbox
@@ -584,8 +617,11 @@ fn resolve_git_exclude_path(dir: &Path) -> Option<PathBuf> {
         // Format: "gitdir: /path/to/main/.git/worktrees/name"
         let content = fs::read_to_string(&git_path).ok()?;
         let gitdir = content.strip_prefix("gitdir: ")?.trim();
+        // A relative gitdir (`worktree.useRelativePaths`, which jj uses) is
+        // relative to the worktree.
+        let gitdir = crate::util::normalize_path(&dir.join(gitdir));
         // Go up two levels from worktrees/<name> to get to .git/
-        let main_git = Path::new(gitdir).ancestors().nth(2)?;
+        let main_git = gitdir.ancestors().nth(2)?;
         Some(main_git.join("info/exclude"))
     } else {
         None
@@ -1083,5 +1119,65 @@ mod tests {
         // Verify content
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content, "test prompt");
+    }
+
+    #[test]
+    fn prompt_file_name_sanitizes_shell_metacharacters() {
+        // Common branch names preserve existing readable filenames
+        assert_eq!(
+            super::prompt_file_name("feature/add-login"),
+            "PROMPT-feature-add-login.md"
+        );
+        assert_eq!(
+            super::prompt_file_name("release/1.0"),
+            "PROMPT-release-1.0.md"
+        );
+        assert_eq!(
+            super::prompt_file_name("fix_bug-123"),
+            "PROMPT-fix_bug-123.md"
+        );
+
+        // Shell metacharacters, quotes, whitespace, and path separators are stripped
+        let hostile = "owner-x$(touch${IFS}pwned)'`id`;|& \"foo/bar\\baz";
+        let sanitized = super::prompt_file_name(hostile);
+        assert!(sanitized.starts_with("PROMPT-"));
+        assert!(sanitized.ends_with(".md"));
+        assert!(
+            sanitized
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+            "sanitized prompt filename contains unsafe characters: {sanitized}"
+        );
+        // Should pass through shell_quote unchanged (no single quotes needed)
+        assert_eq!(crate::shell::shell_quote(&sanitized), sanitized);
+    }
+
+    #[test]
+    fn write_prompt_file_sanitizes_hostile_branch_name() {
+        use crate::prompt::Prompt;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let hostile = "owner-x$(touch${IFS}pwned)";
+        let prompt = Prompt::Inline("review PR".to_string());
+
+        let worktree_file = super::write_prompt_file(Some(temp.path()), hostile, &prompt)
+            .expect("Should create prompt file in worktree");
+        let wt_name = worktree_file.file_name().unwrap().to_str().unwrap();
+        assert!(!wt_name.contains('$'));
+        assert!(!wt_name.contains('('));
+        assert_eq!(
+            std::fs::read_to_string(&worktree_file).unwrap(),
+            "review PR"
+        );
+
+        let legacy_file = super::write_prompt_file(None, hostile, &prompt)
+            .expect("Should create legacy prompt file");
+        let legacy_name = legacy_file.file_name().unwrap().to_str().unwrap();
+        assert!(legacy_name.starts_with("workmux-prompt-"));
+        assert!(!legacy_name.contains('$'));
+        assert!(!legacy_name.contains('('));
+        assert_eq!(std::fs::read_to_string(&legacy_file).unwrap(), "review PR");
+        let _ = std::fs::remove_file(legacy_file);
     }
 }

@@ -72,7 +72,9 @@ const WORKTREE_COLUMNS: &[Column] = &[
         &[
             ("Enter", "open / jump to window"),
             ("c", "close window"),
-            ("r", "remove worktree"),
+            ("v", "select / deselect"),
+            ("Esc", "clear selection"),
+            ("r", "remove selected"),
             ("b", "change base branch"),
             ("p", "PR actions"),
             ("x", "run tools"),
