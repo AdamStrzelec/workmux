@@ -18,6 +18,7 @@ To avoid wasted effort, open an issue first to discuss your proposed change.
 - tmux (required for tests)
 - WezTerm (optional, for testing WezTerm backend)
 - Zellij (optional, for testing Zellij backend)
+- Rex (optional, for testing the Rex backend)
 
 ## Development setup
 
@@ -63,6 +64,9 @@ By default, tests run against **tmux only**.
 # Test with WezTerm (requires WezTerm to be running)
 WORKMUX_TEST_BACKEND=wezterm just itest
 
+# Test with Rex (each test starts a private Rex server)
+just itest --backend=rex
+
 # Test both backends
 just itest --backend=tmux,wezterm
 
@@ -105,6 +109,11 @@ just clippy      # Lint Rust code
 just ruff-check  # Lint Python tests
 just pyright     # Type check Python tests
 ```
+
+Local checks write logs to `target/check-logs/` by default.
+
+`just check-ci` runs the same checks and verifies tracked changes in the
+original checkout. `just itest` runs locally.
 
 ## Pull request guidelines
 

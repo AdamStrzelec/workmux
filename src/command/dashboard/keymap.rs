@@ -20,6 +20,14 @@ pub enum Context {
 
 /// Map a key event to an action for the given context.
 pub fn action_for_key(ctx: Context, key: KeyEvent, exit_key: InputExitKey) -> Option<Action> {
+    // Tips show in the agents view only: `x` opens the run tools menu in worktrees.
+    if ctx == Context::DashboardNormal && key.modifiers.is_empty() {
+        match key.code {
+            KeyCode::Char('g') => return Some(Action::OpenTip),
+            KeyCode::Char('x') => return Some(Action::DismissTip),
+            _ => {}
+        }
+    }
     match ctx {
         Context::DashboardNormal => dashboard_normal_key(key),
         Context::DashboardInput => dashboard_input_key(key, exit_key),
@@ -71,9 +79,6 @@ fn dashboard_normal_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('O') => Some(Action::OpenPrChecks),
         KeyCode::Char('e') => Some(Action::OpenInEditor),
         KeyCode::Char('b') => Some(Action::ShowBaseBranchPicker),
-        // Act only while the remote servers footer tip is on screen.
-        KeyCode::Char('g') => Some(Action::OpenRemoteGuide),
-        KeyCode::Char('x') => Some(Action::DismissRemoteTip),
         KeyCode::Char('X') => Some(Action::KillSelected),
         KeyCode::Char('r') => Some(Action::RemoveSelectedWorktree),
         KeyCode::Char('R') => Some(Action::StartSweep),
@@ -109,6 +114,8 @@ fn worktree_normal_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             Some(Action::WorktreePrevious)
         }
+        KeyCode::Char('v') => Some(Action::ToggleWorktreeMark),
+        KeyCode::Esc => Some(Action::ClearWorktreeMarks),
         KeyCode::Enter => Some(Action::JumpToSelectedWorktree),
         KeyCode::Char('o') => Some(Action::OpenPr),
         KeyCode::Char('O') => Some(Action::OpenPrChecks),
@@ -268,7 +275,9 @@ pub fn help_rows(ctx: Context, exit_key: InputExitKey) -> Vec<(String, &'static 
             ("O", "Open PR checks in browser"),
             ("e", "Open in VS Code"),
             ("a", "Add worktree"),
-            ("r", "Remove worktree"),
+            ("v", "Toggle selection"),
+            ("Esc", "Clear selection"),
+            ("r", "Remove selected worktrees"),
             ("c", "Close mux window"),
             ("R", "Sweep cleanup"),
             ("s", "Cycle sort mode"),
@@ -332,20 +341,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_tip_keys_belong_to_the_agents_view() {
+    fn tip_keys_only_apply_in_agents_normal_mode() {
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        assert_eq!(
-            dashboard_normal_key(key('g')),
-            Some(Action::OpenRemoteGuide)
-        );
-        assert_eq!(
-            dashboard_normal_key(key('x')),
-            Some(Action::DismissRemoteTip)
-        );
+        let agents = |c| action_for_key(Context::DashboardNormal, key(c), InputExitKey::Escape);
+        assert_eq!(agents('g'), Some(Action::OpenTip));
+        assert_eq!(agents('x'), Some(Action::DismissTip));
+        for ctx in [Context::DashboardFilter, Context::WorktreeFilter] {
+            assert_eq!(
+                action_for_key(ctx, key('g'), InputExitKey::Escape),
+                Some(Action::FilterAppendChar('g'))
+            );
+        }
         assert_eq!(dashboard_normal_key(key('X')), Some(Action::KillSelected));
-        assert_eq!(worktree_normal_key(key('g')), None);
-        // The remote tip only shows in the agents view; `x` opens run tools here.
-        assert_eq!(worktree_normal_key(key('x')), Some(Action::ShowToolMenu));
+        let worktree = |c| action_for_key(Context::WorktreeNormal, key(c), InputExitKey::Escape);
+        assert_eq!(worktree('g'), None);
+        assert_eq!(worktree('x'), Some(Action::ShowToolMenu));
+        // Space stays the shortcut menu, so selection has its own key.
+        assert_eq!(worktree(' '), Some(Action::ShowKeyMenu));
+        assert_eq!(worktree('v'), Some(Action::ToggleWorktreeMark));
     }
 
     #[test]
@@ -463,7 +476,7 @@ mod tests {
 
         for (ctx, expected) in [
             (Context::DashboardNormal, None),
-            (Context::WorktreeNormal, None),
+            (Context::WorktreeNormal, Some(Action::ClearWorktreeMarks)),
             (Context::DashboardInput, Some(Action::ExitInputMode)),
             (Context::DashboardFilter, Some(Action::ClearFilter)),
             (Context::WorktreeFilter, Some(Action::ClearFilter)),

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
 use super::actions::{Action, apply_action};
@@ -10,8 +10,9 @@ use super::app::{
     ViewMode,
 };
 use super::layout::{
-    FOOTER_HELP_WIDTH, REMOTE_TIP_GUIDE_COLUMNS, REMOTE_TIP_HIDE_COLUMNS, RemoteTipFooter,
-    dashboard_content_areas, dashboard_outer_areas, remote_tip_footer,
+    CHASM_HIDE_COLUMNS, CHASM_LINK_COLUMNS, FOOTER_HELP_WIDTH, REMOTE_TIP_GUIDE_COLUMNS,
+    REMOTE_TIP_HIDE_COLUMNS, RemoteTipFooter, dashboard_content_areas, dashboard_outer_areas,
+    diff_view_areas, remote_tip_footer,
 };
 use crate::config::DashboardLayout;
 
@@ -238,7 +239,7 @@ fn worktree_context_commands() -> Vec<PaletteCommand> {
             action: Action::CloseSelectedWorktreeWindow,
         },
         PaletteCommand {
-            label: "Remove worktree",
+            label: "Remove selected worktrees",
             key_hint: "r",
             action: Action::RemoveSelectedWorktree,
         },
@@ -423,6 +424,11 @@ fn dashboard_target_at(app: &App, column: u16, row: u16) -> MouseTarget {
     if row == outer[2].y {
         return dashboard_footer_target(app, column);
     }
+    if let Some(tip) = app.chasm_tip.visible_area()
+        && contains(tip, column, row)
+    {
+        return tip_target(column - tip.x, CHASM_LINK_COLUMNS, CHASM_HIDE_COLUMNS);
+    }
 
     let offset = match app.active_tab {
         DashboardTab::Agents => app.table_state.offset(),
@@ -568,14 +574,21 @@ fn remote_tip_target(tip: Rect, column: u16) -> Option<MouseTarget> {
     if !(tip.x..tip.right()).contains(&column) {
         return None;
     }
-    let offset = column - tip.x;
-    Some(if REMOTE_TIP_GUIDE_COLUMNS.contains(&offset) {
-        MouseTarget::Action(Action::OpenRemoteGuide)
-    } else if REMOTE_TIP_HIDE_COLUMNS.contains(&offset) {
-        MouseTarget::Action(Action::DismissRemoteTip)
+    Some(tip_target(
+        column - tip.x,
+        REMOTE_TIP_GUIDE_COLUMNS,
+        REMOTE_TIP_HIDE_COLUMNS,
+    ))
+}
+
+fn tip_target(offset: u16, link: std::ops::Range<u16>, hide: std::ops::Range<u16>) -> MouseTarget {
+    if link.contains(&offset) {
+        MouseTarget::Action(Action::OpenTip)
+    } else if hide.contains(&offset) {
+        MouseTarget::Action(Action::DismissTip)
     } else {
         MouseTarget::None
-    })
+    }
 }
 
 fn item_widths(items: &[FooterItem]) -> Vec<u16> {
@@ -637,7 +650,9 @@ fn agent_footer_items(app: &App) -> Vec<FooterItem> {
 
 fn worktree_footer_items(app: &App) -> Vec<FooterItem> {
     let mut items = vec![
+        FooterItem::action("Enter Open", Action::JumpToSelectedWorktree),
         FooterItem::action("a Add", Action::AddWorktree),
+        FooterItem::action("v Select", Action::ToggleWorktreeMark),
         FooterItem::action("r Remove", Action::RemoveSelectedWorktree),
         FooterItem::action("R Sweep", Action::StartSweep),
         FooterItem::action("c Close", Action::CloseSelectedWorktreeWindow),
@@ -650,6 +665,12 @@ fn worktree_footer_items(app: &App) -> Vec<FooterItem> {
         FooterItem::action("p PR menu", Action::ShowPrMenu),
         FooterItem::action("P Project", Action::ShowProjectPicker),
     ];
+    if !app.marked.is_empty() {
+        items.insert(
+            4,
+            FooterItem::action("Esc Clear", Action::ClearWorktreeMarks),
+        );
+    }
     if !app.worktree_filter_text.is_empty() {
         items.push(FooterItem::action(
             format!("/ {}", app.worktree_filter_text),
@@ -667,17 +688,15 @@ fn diff_target_at(area: Rect, diff: &super::diff::DiffView, column: u16, row: u1
     if !contains(area, column, row) {
         return MouseTarget::None;
     }
-    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
-    if row == chunks[1].y {
+    let (_, footer, file_list) = diff_view_areas(area, !diff.file_list.is_empty());
+    if row == footer.y {
         return footer_target_at(area.x + 2, column, &diff_footer_items(diff));
     }
-    if diff.file_list.is_empty() {
+    let Some(file_list) = file_list else {
         return MouseTarget::Diff;
-    }
-    let content =
-        Layout::horizontal([Constraint::Min(40), Constraint::Percentage(25)]).split(chunks[0]);
-    if contains(content[1], column, row) {
-        let first_row = content[1].y.saturating_add(1);
+    };
+    if contains(file_list, column, row) {
+        let first_row = file_list.y.saturating_add(1);
         if row >= first_row {
             let index = usize::from(row - first_row);
             if index < diff.file_list.len() {
@@ -972,13 +991,13 @@ mod tests {
             ] {
                 assert_eq!(
                     tip_target(width, tip_x + offset),
-                    MouseTarget::Action(Action::OpenRemoteGuide),
+                    MouseTarget::Action(Action::OpenTip),
                     "{width}"
                 );
             }
             assert_eq!(
                 tip_target(width, tip_x + REMOTE_TIP_HIDE_COLUMNS.start),
-                MouseTarget::Action(Action::DismissRemoteTip),
+                MouseTarget::Action(Action::DismissTip),
                 "{width}"
             );
         }
@@ -1013,7 +1032,7 @@ mod tests {
             assert!(
                 !matches!(
                     tip_target(50, column),
-                    MouseTarget::Action(Action::OpenRemoteGuide | Action::DismissRemoteTip)
+                    MouseTarget::Action(Action::OpenTip | Action::DismissTip)
                 ),
                 "{column}"
             );

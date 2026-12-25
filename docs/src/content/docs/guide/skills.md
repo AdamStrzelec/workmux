@@ -27,6 +27,31 @@ dashboard:
   merge: "/merge"
 ```
 
+The dashboard types this text as is, so use the syntax of the agent you run: `/skill:merge` in Pi, `$merge` in Codex.
+
+To invoke a skill in another agent, use `workmux send --skill`. It types the skill invocation in the target agent's syntax, so the same command works for every agent:
+
+```bash
+workmux send feature-auth --skill merge
+workmux send feature-auth --skill rebase main   # text after the target is passed to the skill
+```
+
+| Agent                             | Sent as        |
+| --------------------------------- | -------------- |
+| Claude Code, Gemini CLI, OpenCode | `/merge`       |
+| Pi, Oh My Pi                      | `/skill:merge` |
+| Codex                             | `$merge`       |
+
+OpenCode has no prompt syntax for skills, so `workmux setup --skills` also installs each skill as an OpenCode command. For other agents, and for agents in [remote workspaces](/guide/remote/), `send --skill` sends nothing and fails with `skill_unsupported` (exit 9).
+
+`workmux skill show <name> [args]` prints a bundled skill's instructions, with the arguments filled in. An agent can run it and follow the output, whatever its skill syntax and whether or not the skill is installed. The `/worktree` skill uses it to tell worktree agents to merge when they finish:
+
+```bash
+workmux send feature-auth "Run \`workmux skill show merge\` and follow the instructions it prints."
+```
+
+If you have customized an installed copy of the skill, it prints that copy instead of the bundled one.
+
 ## Installation
 
 Run `workmux setup` to install all skills automatically:
@@ -37,11 +62,13 @@ workmux setup --skills
 
 This detects installed Claude Code, OpenCode, Pi, and Oh My Pi agents and copies skills to the right location. The setup wizard also offers skill installation on first run.
 
+If you edited an installed bundled skill, `workmux setup` shows the diff and asks before replacing it. `workmux setup --skills --yes` skips the prompts and replaces locally edited bundled skills, so use it only when you don't need to keep those edits.
+
 You can also copy skills manually from [`skills/`](https://github.com/raine/workmux/tree/main/skills) to your skills directory:
 
 **Claude Code**: `~/.claude/skills/` (or project `.claude/skills/`). If `CLAUDE_CONFIG_DIR` is set, `workmux setup --skills` installs to `$CLAUDE_CONFIG_DIR/skills/` instead.
 
-**OpenCode**: `~/.config/opencode/skills/`.
+**OpenCode**: `~/.config/opencode/skills/`, and as commands in `~/.config/opencode/command/` (`merge/SKILL.md` becomes `merge.md`).
 
 **Pi**: `~/.pi/agent/skills/`.
 
@@ -146,7 +173,7 @@ The typical coordinator workflow:
 3. Confirm agents started with `workmux wait --status working`
 4. Wait for completion with `workmux wait`
 5. Review results with `workmux capture`
-6. Merge one at a time by sending `/merge` to each agent sequentially
+6. Merge one at a time with `workmux send <agent> --skill merge`, one agent after another
 
 ### When to use `/coordinator` vs `/worktree`
 

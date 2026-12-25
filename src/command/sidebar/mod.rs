@@ -5,18 +5,26 @@
 //! to the daemon and receives updates, enabling instant window-switch response
 //! without per-pane polling.
 //!
+//! Backend-specific behaviour goes through `host::SidebarHost`: every entry
+//! point resolves the host once and dispatches on it exhaustively.
+//!
 //! # Module structure
 //!
 //! - `app` - application state and selection logic
 //! - `client` - Unix socket client for receiving daemon snapshots
 //! - `daemon` - background process that polls multiplexer state and broadcasts snapshots
 //! - `daemon_ctrl` - daemon lifecycle (spawn, kill, signal, health checks)
-//! - `hooks` - tmux hook installation and removal
-//! - `layout_tree` - tmux layout tree parser, reflow, and sidebar removal
-//! - `panes` - sidebar pane creation, destruction, and shutdown
+//! - `host` - the multiplexer hosting the sidebars, and its behaviour
+//! - `navigation` - agent navigation shared by every host
+//! - `placed` - entry points on Zellij and Rex, where workmux places sidebars
+//! - `preferences` - preferences every sidebar on a server shares
+//! - `rex_panes` - sidebar placement, sizing, and scope on Rex
 //! - `runtime` - TUI event loop
 //! - `snapshot` - snapshot data types and builder
+//! - `store` - where shared sidebar state lives on each host
+//! - `tmux` - entry points, hooks, layout reflow, and sidebar panes on tmux
 //! - `ui` - ratatui rendering (compact and tile layouts)
+//! - `zellij_panes` - sidebar placement on Zellij
 
 mod app;
 mod client;
@@ -24,256 +32,41 @@ mod daemon;
 mod daemon_ctrl;
 #[cfg(target_os = "macos")]
 mod fsevent;
-mod hooks;
-mod layout_tree;
-mod panes;
+mod host;
+mod navigation;
+mod placed;
+mod preferences;
+mod rex_panes;
 mod runtime;
 mod session_state;
 mod snapshot;
+mod store;
 mod template;
+mod tmux;
 mod ui;
-pub(crate) mod view;
+mod view;
 mod zellij_panes;
 
-use crate::cmd::Cmd;
 use crate::config::{SidebarHeight, SidebarPosition, SidebarWidth};
-use crate::multiplexer::{Multiplexer, create_backend, detect_backend, detect_backend_strict};
+use crate::multiplexer::{Multiplexer, create_backend, detect_backend_strict};
 use anyhow::{Result, anyhow, bail};
 
 pub(crate) use self::app::templates_use_prompt;
 
-use self::daemon_ctrl::{ensure_daemon_running, kill_daemon, signal_daemon, signal_daemon_for};
-use self::hooks::{install_hooks, remove_hooks};
-use self::panes::{
-    create_sidebar_in_window, create_sidebars_in_all_windows, create_sidebars_in_session,
-    find_sidebar_in_window, kill_all_sidebars_and_restore_layouts, kill_sidebars_in_session,
-};
+pub use self::navigation::NavAction;
 
-const SIDEBAR_ROLE_VALUE: &str = "sidebar";
-/// Pane option holding the extent the last layout reflow gave a sidebar.
-/// A sidebar resized to this extent was resized by workmux, not by the user.
-const SIDEBAR_APPLIED_SIZE_OPTION: &str = "@workmux_sidebar_applied_size";
+use self::daemon_ctrl::signal_daemon;
+use self::host::SidebarHost;
+use self::placed::Reach;
+use self::preferences::GroupingOverride;
+
 const MIN_WIDTH: u16 = 25;
 const MAX_WIDTH: u16 = 50;
 const MAX_SANE_WIDTH: u16 = 80;
 const MIN_HEIGHT: u16 = 1;
 const MAX_HEIGHT: u16 = 5;
 
-/// Global tmux options set while the sidebar is active.
-const SIDEBAR_GLOBAL_OPTIONS: &[&str] = &[
-    "@workmux_sidebar_enabled",
-    "@workmux_sidebar_agents",
-    "@workmux_sleeping_panes",
-    "@workmux_sidebar_scope",
-    "@workmux_sidebar_width",
-    "@workmux_sidebar_height",
-    "@workmux_sidebar_position",
-    "@workmux_sidebar_optout_sessions",
-];
-
-/// Active sidebar scope on this tmux server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SidebarScope {
-    /// No sidebar active.
-    Off,
-    /// Sidebar active in all sessions.
-    Global,
-    /// Sidebar active in specific sessions (by stable session_id like "$0").
-    Sessions(std::collections::HashSet<String>),
-}
-
-fn navigate_zellij(mux: &dyn Multiplexer, action: NavAction) -> Result<()> {
-    let state = session_state::read(&mux.instance_id())?;
-    let mut panes: Vec<String> = state.ordered_agents;
-    if panes.is_empty() {
-        bail!("no sidebar agents found (is the sidebar running?)");
-    }
-
-    let live = mux.get_all_live_pane_info()?;
-    let current_pane_id = mux
-        .active_pane_id()
-        .or_else(|| mux.current_pane_id())
-        .unwrap_or_default();
-    let current_window_id = live
-        .get(&current_pane_id)
-        .and_then(|info| info.window_id.clone())
-        .unwrap_or_default();
-    let pane_window_ids: std::collections::HashMap<String, String> = live
-        .iter()
-        .filter_map(|(pane_id, info)| Some((pane_id.clone(), info.window_id.as_ref()?.clone())))
-        .collect();
-
-    if read_sidebar_filter_mode() == app::SidebarFilterMode::Session {
-        let current_session = mux.instance_id();
-        panes.retain(|pane_id| {
-            live.get(pane_id)
-                .and_then(|info| info.session.as_deref())
-                .is_none_or(|session| session == current_session)
-        });
-    }
-    if panes.is_empty() {
-        bail!("no matching agents found");
-    }
-
-    let pane_refs: Vec<&str> = panes.iter().map(String::as_str).collect();
-    let current_anchor = navigation_anchor_pane(
-        &pane_refs,
-        &current_pane_id,
-        &current_window_id,
-        &pane_window_ids,
-    );
-    let current_idx = current_anchor
-        .and_then(|pane_id| pane_refs.iter().position(|candidate| *candidate == pane_id));
-    let target_idx = match &action {
-        NavAction::Jump(n) => compute_nav_target(&action, current_idx, pane_refs.len())
-            .ok_or_else(|| anyhow!("agent {} out of range (1-{})", n, pane_refs.len()))?,
-        _ => compute_nav_target(&action, current_idx, pane_refs.len())
-            .expect("non-empty pane list guarantees a navigation target"),
-    };
-
-    mux.switch_to_pane(pane_refs[target_idx], None)?;
-    signal_daemon_for(mux);
-    Ok(())
-}
-
-fn parse_scope(raw: &str, enabled: bool) -> SidebarScope {
-    match raw.trim() {
-        "" if enabled => SidebarScope::Global,
-        "" => SidebarScope::Off,
-        "global" => SidebarScope::Global,
-        ids => {
-            let set: std::collections::HashSet<String> =
-                ids.split_whitespace().map(String::from).collect();
-            SidebarScope::Sessions(set)
-        }
-    }
-}
-
-/// Read the current sidebar scope from tmux.
-pub(super) fn current_scope() -> SidebarScope {
-    let raw = Cmd::new("tmux")
-        .args(&["show-option", "-gqv", "@workmux_sidebar_scope"])
-        .run_and_capture_stdout()
-        .ok()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let enabled = Cmd::new("tmux")
-        .args(&["show-option", "-gqv", "@workmux_sidebar_enabled"])
-        .run_and_capture_stdout()
-        .ok()
-        .is_some_and(|s| s.trim() == "1");
-    parse_scope(&raw, enabled)
-}
-
-/// Set the sidebar scope in tmux.
-fn set_scope(scope: &SidebarScope) {
-    match scope {
-        SidebarScope::Off => {
-            let _ = Cmd::new("tmux")
-                .args(&["set-option", "-gu", "@workmux_sidebar_scope"])
-                .run();
-        }
-        SidebarScope::Global => {
-            let _ = Cmd::new("tmux")
-                .args(&["set-option", "-g", "@workmux_sidebar_scope", "global"])
-                .run();
-        }
-        SidebarScope::Sessions(ids) => {
-            let val: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-            let val = val.join(" ");
-            let _ = Cmd::new("tmux")
-                .args(&["set-option", "-g", "@workmux_sidebar_scope", &val])
-                .run();
-        }
-    }
-}
-
-fn parse_session_id_set(raw: &str) -> std::collections::HashSet<String> {
-    raw.split_whitespace().map(String::from).collect()
-}
-
-fn serialize_session_id_set(ids: &std::collections::HashSet<String>) -> String {
-    let mut val: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-    val.sort_unstable();
-    val.join(" ")
-}
-
-fn current_optout_sessions() -> std::collections::HashSet<String> {
-    Cmd::new("tmux")
-        .args(&["show-option", "-gqv", "@workmux_sidebar_optout_sessions"])
-        .run_and_capture_stdout()
-        .ok()
-        .map(|s| parse_session_id_set(&s))
-        .unwrap_or_default()
-}
-
-fn set_optout_sessions(ids: &std::collections::HashSet<String>) {
-    if ids.is_empty() {
-        let _ = Cmd::new("tmux")
-            .args(&["set-option", "-gu", "@workmux_sidebar_optout_sessions"])
-            .run();
-    } else {
-        let val = serialize_session_id_set(ids);
-        let _ = Cmd::new("tmux")
-            .args(&["set-option", "-g", "@workmux_sidebar_optout_sessions", &val])
-            .run();
-    }
-}
-
-fn session_opted_out(session_id: &str) -> bool {
-    current_optout_sessions().contains(session_id)
-}
-
-/// Get the current tmux session's stable ID (e.g., "$0").
-/// Check whether a window passes the sidebar scope filter.
-///
-/// Returns `true` if the window should be processed, `false` if it should be
-/// skipped.
-fn apply_scope_filter(scope: &SidebarScope, window_id: &str) -> bool {
-    let window_session_id = get_window_session_id(window_id);
-    match scope {
-        SidebarScope::Global => match window_session_id {
-            Some(ref window_sid) if session_opted_out(window_sid) => false,
-            Some(_) => true,
-            None => false,
-        },
-        SidebarScope::Sessions(ids) => {
-            matches!(window_session_id, Some(ref window_sid) if ids.contains(window_sid))
-        }
-        SidebarScope::Off => false,
-    }
-}
-
-/// Get the current tmux session's stable ID (e.g., "$0").
-fn get_current_session_id() -> Result<String> {
-    let s = Cmd::new("tmux")
-        .args(&["display-message", "-p", "#{session_id}"])
-        .run_and_capture_stdout()?
-        .trim()
-        .to_string();
-    if s.is_empty() {
-        return Err(anyhow!("could not detect tmux session"));
-    }
-    Ok(s)
-}
-
-/// Get the session_id a window belongs to.
-fn get_window_session_id(window_id: &str) -> Option<String> {
-    Cmd::new("tmux")
-        .args(&["display-message", "-t", window_id, "-p", "#{session_id}"])
-        .run_and_capture_stdout()
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Unset all sidebar global tmux options.
-fn clear_sidebar_globals() {
-    for opt in SIDEBAR_GLOBAL_OPTIONS {
-        let _ = Cmd::new("tmux").args(&["set-option", "-gu", opt]).run();
-    }
-}
-
+/// The position in effect: the shared or requested one, else the config's.
 fn configured_position(
     config: &crate::config::Config,
     position: Option<SidebarPosition>,
@@ -281,45 +74,11 @@ fn configured_position(
     position.or(config.sidebar.position).unwrap_or_default()
 }
 
-pub(super) fn read_sidebar_position(config: &crate::config::Config) -> SidebarPosition {
-    let mux = create_backend(detect_backend());
-    if mux.name() == "zellij" {
-        if let Ok(state) = session_state::read(&mux.instance_id())
-            && let Some(position) = state.position
-        {
-            return position;
-        }
-    } else if mux.name() == "tmux"
-        && let Ok(output) = Cmd::new("tmux")
-            .args(&["show-option", "-gqv", "@workmux_sidebar_position"])
-            .run_and_capture_stdout()
-    {
-        match output.trim() {
-            "top" => return SidebarPosition::Top,
-            "left" => return SidebarPosition::Left,
-            _ => {}
-        }
-    }
-
-    configured_position(config, None)
-}
-
-fn set_sidebar_position(position: SidebarPosition) {
-    let mux = create_backend(detect_backend());
-    if mux.name() == "zellij" {
-        let _ = session_state::update(&mux.instance_id(), |state| {
-            state.position = Some(position);
-        });
-        return;
-    }
-
-    let value = match position {
-        SidebarPosition::Left => "left",
-        SidebarPosition::Top => "top",
-    };
-    let _ = Cmd::new("tmux")
-        .args(&["set-option", "-g", "@workmux_sidebar_position", value])
-        .run();
+pub(super) fn read_sidebar_position(
+    host: &SidebarHost,
+    config: &crate::config::Config,
+) -> SidebarPosition {
+    configured_position(config, host.store().position())
 }
 
 fn default_width_for(tw: u16) -> u16 {
@@ -374,179 +133,48 @@ fn resolve_height_for(config: &crate::config::Config, th: u16, synced_height: Op
     default.clamp(1, max_h)
 }
 
-/// Read the synced sidebar width from tmux global option, falling back to settings.
-fn read_sidebar_width() -> Option<u16> {
-    if let Ok(output) = Cmd::new("tmux")
-        .args(&["show-option", "-gqv", "@workmux_sidebar_width"])
-        .run_and_capture_stdout()
-        && let Ok(w) = output.trim().parse::<u16>()
-        && w > 0
-    {
-        return Some(w);
-    }
-
-    if let Ok(store) = crate::state::StateStore::new()
-        && let Ok(settings) = store.load_settings()
-    {
-        return settings.sidebar_width;
-    }
-
-    None
-}
-
-fn read_sidebar_height() -> Option<u16> {
-    if let Ok(output) = Cmd::new("tmux")
-        .args(&["show-option", "-gqv", "@workmux_sidebar_height"])
-        .run_and_capture_stdout()
-        && let Ok(h) = output.trim().parse::<u16>()
-        && h > 0
-    {
-        return Some(h);
-    }
-
-    if let Ok(store) = crate::state::StateStore::new()
-        && let Ok(settings) = store.load_settings()
-    {
-        return settings.sidebar_height;
-    }
-
-    None
-}
-
-/// Set the synced sidebar width in tmux global option and persist to settings.
-fn set_sidebar_width(width: u16) {
-    let _ = Cmd::new("tmux")
-        .args(&[
-            "set-option",
-            "-g",
-            "@workmux_sidebar_width",
-            &width.to_string(),
-        ])
-        .run();
-
-    if let Ok(store) = crate::state::StateStore::new()
-        && let Ok(mut settings) = store.load_settings()
-    {
-        settings.sidebar_width = Some(width);
-        let _ = store.save_settings(&settings);
-    }
-}
-
-fn set_sidebar_height(height: u16) {
-    let _ = Cmd::new("tmux")
-        .args(&[
-            "set-option",
-            "-g",
-            "@workmux_sidebar_height",
-            &height.to_string(),
-        ])
-        .run();
-
-    if let Ok(store) = crate::state::StateStore::new()
-        && let Ok(mut settings) = store.load_settings()
-    {
-        settings.sidebar_height = Some(height);
-        let _ = store.save_settings(&settings);
-    }
-}
-
-/// Resolve effective sidebar width, checking synced width first.
-fn effective_width_for(config: &crate::config::Config, window_w: u16) -> u16 {
-    let synced = read_sidebar_width();
-    resolve_width_for(config, window_w, synced)
-}
-
-fn effective_height_for(config: &crate::config::Config, window_h: u16) -> u16 {
-    let synced = read_sidebar_height();
-    resolve_height_for(config, window_h, synced)
-}
-
-fn effective_size_for(
+/// Sidebar extent along `position`'s axis for a window `window_cells` wide
+/// (left) or tall (top).
+fn resolve_extent_for(
     config: &crate::config::Config,
     position: SidebarPosition,
-    window_extent: u16,
+    window_cells: u16,
+    synced: Option<u16>,
 ) -> u16 {
     match position {
-        SidebarPosition::Left => effective_width_for(config, window_extent),
-        SidebarPosition::Top => effective_height_for(config, window_extent),
+        SidebarPosition::Left => resolve_width_for(config, window_cells, synced),
+        SidebarPosition::Top => resolve_height_for(config, window_cells, synced),
     }
 }
 
-/// Reflow all sidebar windows except the given one.
-pub(super) fn reflow_all_sidebars_except(exclude_window_id: &str) {
-    let config = crate::config::Config::load(None).unwrap_or_default();
-    let synced = read_sidebar_width();
-    let sidebars = panes::list_sidebar_panes();
-
-    for (window_id, pane_id) in sidebars {
-        if window_id == exclude_window_id {
-            continue;
-        }
-        let position = read_sidebar_position(&config);
-        let format = match position {
-            SidebarPosition::Left => "#{window_width}",
-            SidebarPosition::Top => "#{window_height}",
-        };
-        let window_extent: u16 = Cmd::new("tmux")
-            .args(&["display-message", "-t", &window_id, "-p", format])
-            .run_and_capture_stdout()
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
-        let size = match position {
-            SidebarPosition::Left => resolve_width_for(&config, window_extent, synced),
-            SidebarPosition::Top => {
-                resolve_height_for(&config, window_extent, read_sidebar_height())
-            }
-        };
-        layout_tree::reflow_after_sidebar_add(&window_id, &pane_id, position, size);
+/// The extent along `position`'s axis the user last gave a sidebar by
+/// resizing it, as settings.json keeps it.
+fn saved_extent(position: SidebarPosition) -> Option<u16> {
+    let settings = crate::state::StateStore::new().ok()?.load_settings().ok()?;
+    match position {
+        SidebarPosition::Left => settings.sidebar_width,
+        SidebarPosition::Top => settings.sidebar_height,
     }
+    .filter(|cells| *cells > 0)
 }
 
-/// Reflow sidebar layouts in all windows.
+fn save_extent(position: SidebarPosition, cells: u16) -> Result<()> {
+    let store = crate::state::StateStore::new()?;
+    let mut settings = store.load_settings()?;
+    match position {
+        SidebarPosition::Left => settings.sidebar_width = Some(cells),
+        SidebarPosition::Top => settings.sidebar_height = Some(cells),
+    }
+    store.save_settings(&settings)
+}
+
+/// Reflow sidebar layouts in all windows (called by a hidden command).
 pub fn reflow_all(exclude_window: Option<&str>) -> Result<()> {
-    let scope = current_scope();
-    if matches!(scope, SidebarScope::Off) {
-        return Ok(());
+    match SidebarHost::detect() {
+        Some(SidebarHost::Tmux(tmux)) => tmux::reflow_all(&tmux, exclude_window),
+        // Zellij and Rex have no layout reflow, and no host has no sidebars.
+        Some(SidebarHost::Zellij { .. } | SidebarHost::Rex(_)) | None => Ok(()),
     }
-
-    let config = crate::config::Config::load(None).unwrap_or_default();
-    let position = read_sidebar_position(&config);
-    let synced_width = read_sidebar_width();
-    let synced_height = read_sidebar_height();
-
-    for (window_id, pane_id) in panes::list_sidebar_panes() {
-        if exclude_window.is_some_and(|ex| ex == window_id) {
-            continue;
-        }
-
-        // Scope filter
-        if !apply_scope_filter(&scope, &window_id) {
-            continue;
-        }
-
-        let format = match position {
-            SidebarPosition::Left => "#{window_width}",
-            SidebarPosition::Top => "#{window_height}",
-        };
-        let current_extent = Cmd::new("tmux")
-            .args(&["display-message", "-t", &window_id, "-p", format])
-            .run_and_capture_stdout()
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
-        if current_extent == 0 {
-            continue;
-        }
-
-        let size = match position {
-            SidebarPosition::Left => resolve_width_for(&config, current_extent, synced_width),
-            SidebarPosition::Top => resolve_height_for(&config, current_extent, synced_height),
-        };
-        layout_tree::reflow_after_sidebar_add(&window_id, &pane_id, position, size);
-    }
-
-    Ok(())
 }
 
 fn apply_cli_dimensions(
@@ -562,465 +190,135 @@ fn apply_cli_dimensions(
     }
 }
 
-fn sidebar_mux() -> Result<std::sync::Arc<dyn Multiplexer>> {
+/// The multiplexer the sidebar commands act on, and its sidebar host.
+fn sidebar_mux() -> Result<(std::sync::Arc<dyn Multiplexer>, SidebarHost)> {
     let mux = create_backend(detect_backend_strict()?);
-    if !matches!(mux.name(), "tmux" | "zellij") {
-        return Err(anyhow!(
-            "Sidebar is supported only by tmux and Zellij, not {}",
-            mux.name()
-        ));
-    }
+    let host = SidebarHost::resolve(mux.as_ref())?;
     if !mux.is_running().unwrap_or(false) {
         return Err(anyhow!("{} is not running", mux.name()));
     }
-    Ok(mux)
+    Ok((mux, host))
 }
 
-fn stop_all() {
-    // Stop the daemon first: its heal loop would otherwise recreate sidebars
-    // while they are being torn down.
-    kill_daemon();
-    kill_all_sidebars_and_restore_layouts();
-    remove_hooks();
-    clear_sidebar_globals();
-}
-
-fn on_zellij(
-    mux: &dyn Multiplexer,
-    position: Option<SidebarPosition>,
-    width: Option<SidebarWidth>,
-    height: Option<SidebarHeight>,
-) -> Result<()> {
-    let mut config = crate::config::Config::load(None)?;
-    apply_cli_dimensions(&mut config, width, height);
-    let position = configured_position(&config, position);
-    let instance_id = mux.instance_id();
-    let previous = session_state::read(&instance_id).unwrap_or_default();
-    if previous.position.is_some_and(|current| current != position) {
-        zellij_panes::kill_all_sidebars(&instance_id)?;
-    }
-    let width = config.sidebar.width.clone();
-    let height = config.sidebar.height.clone();
-    session_state::update(&instance_id, |state| {
-        state.enabled = true;
-        state.position = Some(position);
-        state.width.clone_from(&width);
-        state.height.clone_from(&height);
-    })?;
-    let _ = std::thread::spawn(crate::tips::mark_sidebar_used);
-    ensure_daemon_running()?;
-    zellij_panes::create_sidebars_in_all_tabs(&instance_id, position, true)
-}
-
-fn off_zellij(mux: &dyn Multiplexer) -> Result<()> {
-    let instance_id = mux.instance_id();
-    session_state::update(&instance_id, |state| state.enabled = false)?;
-    kill_daemon();
-    zellij_panes::kill_all_sidebars(&instance_id)
-}
-
-/// Ensure the sidebar is running globally across all tmux windows.
+/// Ensure the sidebar is running globally across all windows.
 pub fn on(
     position: Option<SidebarPosition>,
     width: Option<SidebarWidth>,
     height: Option<SidebarHeight>,
 ) -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        return on_zellij(mux.as_ref(), position, width, height);
+    let (_, host) = sidebar_mux()?;
+    match &host {
+        SidebarHost::Tmux(tmux) => tmux::on(tmux, position, width, height),
+        // Zellij sidebars always cover the whole session.
+        SidebarHost::Zellij { instance_id } => {
+            placed::on_zellij(&host, instance_id, position, width, height)
+        }
+        SidebarHost::Rex(rex) => placed::on_rex(rex, Reach::All, position, width, height),
     }
-    let mut config = crate::config::Config::load(None)?;
-    let scope = current_scope();
-    let appearance_changed = position.is_some() || width.is_some() || height.is_some();
-    apply_cli_dimensions(&mut config, width, height);
-    let position = if position.is_none() && matches!(&scope, SidebarScope::Global) {
-        read_sidebar_position(&config)
-    } else {
-        configured_position(&config, position)
-    };
-
-    if matches!(&scope, SidebarScope::Sessions(_)) {
-        stop_all();
-    } else if appearance_changed && matches!(&scope, SidebarScope::Global) {
-        kill_all_sidebars_and_restore_layouts();
-    }
-
-    let _ = std::thread::spawn(crate::tips::mark_sidebar_used);
-    Cmd::new("tmux")
-        .args(&["set-option", "-g", "@workmux_sidebar_enabled", "1"])
-        .run()?;
-    set_sidebar_position(position);
-    set_scope(&SidebarScope::Global);
-    ensure_daemon_running()?;
-    create_sidebars_in_all_windows(&config)?;
-    install_hooks()?;
-    Ok(())
 }
 
 /// Ensure the global sidebar is stopped.
 pub fn off() -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        off_zellij(mux.as_ref())?;
-    } else {
-        stop_all();
+    let (_, host) = sidebar_mux()?;
+    match &host {
+        SidebarHost::Tmux(tmux) => {
+            tmux::stop_all(tmux);
+            Ok(())
+        }
+        SidebarHost::Zellij { instance_id } => placed::off_zellij(&host, instance_id),
+        SidebarHost::Rex(rex) => placed::off_rex(rex, Reach::All),
     }
-    Ok(())
 }
 
-/// Toggle the sidebar globally across all tmux windows.
+/// Toggle the sidebar globally across all windows.
 pub fn toggle(
     position: Option<SidebarPosition>,
     width: Option<SidebarWidth>,
     height: Option<SidebarHeight>,
 ) -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        let instance_id = mux.instance_id();
-        return if zellij_panes::current_tab_has_sidebar(&instance_id).unwrap_or(false) {
-            off_zellij(mux.as_ref())
-        } else {
-            on_zellij(mux.as_ref(), position, width, height)
-        };
-    }
-
-    // Determine intent based on the current window's state
-    let current_window = Cmd::new("tmux")
-        .args(&["display-message", "-p", "#{window_id}"])
-        .run_and_capture_stdout()?
-        .trim()
-        .to_string();
-
-    let current_has_sidebar = find_sidebar_in_window(&current_window).unwrap_or(false);
-
-    // Turning off from one window only hides the sidebar in this session;
-    // `workmux sidebar off` still stops it everywhere.
-    if current_has_sidebar {
-        return off_session();
-    }
-    let session_id = get_current_session_id()?;
-    if matches!(current_scope(), SidebarScope::Global) && session_opted_out(&session_id) {
-        on_session(position, width, height)
-    } else {
-        on(position, width, height)
-    }
-}
-
-/// Pick windows that should host a sidebar but do not.
-///
-/// `windows` lines are `<window_id> <session_id> <extent>`; `with_sidebar`
-/// holds window ids that already have one.
-fn windows_missing_sidebar<'a>(
-    scope: &SidebarScope,
-    optouts: &std::collections::HashSet<String>,
-    windows: &'a str,
-    with_sidebar: &std::collections::HashSet<&str>,
-) -> Vec<(&'a str, u16)> {
-    windows
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let window_id = parts.next()?;
-            let session_id = parts.next()?;
-            let extent = parts.next().and_then(|e| e.parse().ok()).unwrap_or(0);
-            let in_scope = match scope {
-                SidebarScope::Global => !optouts.contains(session_id),
-                SidebarScope::Sessions(ids) => ids.contains(session_id),
-                SidebarScope::Off => false,
-            };
-            (in_scope && !with_sidebar.contains(window_id)).then_some((window_id, extent))
-        })
-        .collect()
-}
-
-/// Recreate sidebars missing from in-scope windows and reinstall tmux hooks.
-///
-/// Called periodically by the daemon. Windows created without firing
-/// `after-new-window` (or with a stale hook from an older binary) would
-/// otherwise stay without a sidebar until it is toggled again.
-pub(super) fn heal_missing_sidebars() -> Result<()> {
-    let scope = current_scope();
-    if matches!(scope, SidebarScope::Off) {
-        return Ok(());
-    }
-    let config = crate::config::Config::load(None).unwrap_or_default();
-    let position = read_sidebar_position(&config);
-    let extent = match position {
-        SidebarPosition::Left => "#{window_width}",
-        SidebarPosition::Top => "#{window_height}",
-    };
-    let windows = Cmd::new("tmux")
-        .args(&[
-            "list-windows",
-            "-a",
-            "-F",
-            &format!("#{{window_id}} #{{session_id}} {extent}"),
-        ])
-        .run_and_capture_stdout()?;
-    let panes = Cmd::new("tmux")
-        .args(&["list-panes", "-a", "-F", "#{window_id} #{@workmux_role}"])
-        .run_and_capture_stdout()?;
-    let with_sidebar: std::collections::HashSet<&str> = panes
-        .lines()
-        .filter_map(|l| l.split_once(' '))
-        .filter(|(_, role)| role.trim() == SIDEBAR_ROLE_VALUE)
-        .map(|(w, _)| w)
-        .collect();
-    let optouts = current_optout_sessions();
-    for (window_id, window_extent) in
-        windows_missing_sidebar(&scope, &optouts, &windows, &with_sidebar)
-    {
-        // Re-check: `off` may have run since the scope was read.
-        if matches!(current_scope(), SidebarScope::Off) {
-            return Ok(());
+    let (_, host) = sidebar_mux()?;
+    match &host {
+        SidebarHost::Tmux(tmux) => tmux::toggle(tmux, position, width, height),
+        SidebarHost::Zellij { instance_id } => {
+            placed::toggle_zellij(&host, instance_id, position, width, height)
         }
-        let size = effective_size_for(&config, position, window_extent);
-        if let Err(error) = create_sidebar_in_window(window_id, position, size) {
-            tracing::debug!(window_id, %error, "heal_missing_sidebars: create failed");
-        }
+        SidebarHost::Rex(rex) => placed::toggle_rex(rex, Reach::All, position, width, height),
     }
-    if !matches!(current_scope(), SidebarScope::Off) {
-        install_hooks()?;
-    }
-    Ok(())
 }
 
-/// Ensure the sidebar is running for the current tmux session.
+/// Ensure the sidebar is running for the current session.
 pub fn on_session(
     position: Option<SidebarPosition>,
     width: Option<SidebarWidth>,
     height: Option<SidebarHeight>,
 ) -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        return on_zellij(mux.as_ref(), position, width, height);
-    }
-    let mut config = crate::config::Config::load(None)?;
-    let appearance_changed = position.is_some() || width.is_some() || height.is_some();
-    apply_cli_dimensions(&mut config, width, height);
-    let scope = current_scope();
-    let session_id = get_current_session_id()?;
-    let position = if position.is_none() && !matches!(&scope, SidebarScope::Off) {
-        read_sidebar_position(&config)
-    } else {
-        configured_position(&config, position)
-    };
-
-    if matches!(&scope, SidebarScope::Global) {
-        let mut optouts = current_optout_sessions();
-        optouts.remove(&session_id);
-        set_optout_sessions(&optouts);
-        if appearance_changed {
-            kill_sidebars_in_session(&session_id);
-            set_sidebar_position(position);
+    let (_, host) = sidebar_mux()?;
+    match &host {
+        SidebarHost::Tmux(tmux) => tmux::on_session(tmux, position, width, height),
+        SidebarHost::Zellij { instance_id } => {
+            placed::on_zellij(&host, instance_id, position, width, height)
         }
-        create_sidebars_in_session(&session_id, &config)?;
-        ensure_daemon_running()?;
-        install_hooks()?;
-        return Ok(());
+        SidebarHost::Rex(rex) => {
+            placed::on_rex(rex, Reach::CurrentSession, position, width, height)
+        }
     }
-
-    if appearance_changed {
-        kill_sidebars_in_session(&session_id);
-    }
-    Cmd::new("tmux")
-        .args(&["set-option", "-g", "@workmux_sidebar_enabled", "1"])
-        .run()?;
-    set_sidebar_position(position);
-    let mut ids = match scope {
-        SidebarScope::Sessions(ids) => ids,
-        _ => std::collections::HashSet::new(),
-    };
-    ids.insert(session_id.clone());
-    set_scope(&SidebarScope::Sessions(ids));
-    let _ = std::thread::spawn(crate::tips::mark_sidebar_used);
-    ensure_daemon_running()?;
-    create_sidebars_in_session(&session_id, &config)?;
-    install_hooks()?;
-    Ok(())
 }
 
-/// Ensure the sidebar is stopped for the current tmux session.
+/// Ensure the sidebar is stopped for the current session.
 pub fn off_session() -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        return off_zellij(mux.as_ref());
+    let (_, host) = sidebar_mux()?;
+    match &host {
+        SidebarHost::Tmux(tmux) => tmux::off_session(tmux),
+        SidebarHost::Zellij { instance_id } => placed::off_zellij(&host, instance_id),
+        SidebarHost::Rex(rex) => placed::off_rex(rex, Reach::CurrentSession),
     }
-    let scope = current_scope();
-    let session_id = get_current_session_id()?;
-    match scope {
-        SidebarScope::Global => {
-            let mut optouts = current_optout_sessions();
-            optouts.insert(session_id.clone());
-            set_optout_sessions(&optouts);
-            kill_sidebars_in_session(&session_id);
-        }
-        SidebarScope::Sessions(mut ids) => {
-            kill_sidebars_in_session(&session_id);
-            ids.remove(&session_id);
-            if ids.is_empty() {
-                stop_all();
-            } else {
-                set_scope(&SidebarScope::Sessions(ids));
-            }
-        }
-        SidebarScope::Off => {}
-    }
-    Ok(())
 }
 
-/// Toggle the sidebar for the current tmux session only.
+/// Toggle the sidebar for the current session only.
 pub fn toggle_session(
     position: Option<SidebarPosition>,
     width: Option<SidebarWidth>,
     height: Option<SidebarHeight>,
 ) -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        return toggle(position, width, height);
-    }
-
-    let scope = current_scope();
-    let session_id = get_current_session_id()?;
-
-    if matches!(&scope, SidebarScope::Global) {
-        return if session_opted_out(&session_id) {
-            on_session(position, width, height)
-        } else {
-            off_session()
-        };
-    }
-
-    let current_window = Cmd::new("tmux")
-        .args(&["display-message", "-p", "#{window_id}"])
-        .run_and_capture_stdout()?
-        .trim()
-        .to_string();
-
-    let current_has_sidebar = find_sidebar_in_window(&current_window).unwrap_or(false);
-
-    if current_has_sidebar {
-        off_session()
-    } else {
-        on_session(position, width, height)
+    let (_, host) = sidebar_mux()?;
+    match &host {
+        SidebarHost::Tmux(tmux) => tmux::toggle_session(tmux, position, width, height),
+        SidebarHost::Zellij { instance_id } => {
+            placed::toggle_zellij(&host, instance_id, position, width, height)
+        }
+        SidebarHost::Rex(rex) => {
+            placed::toggle_rex(rex, Reach::CurrentSession, position, width, height)
+        }
     }
 }
 
-fn get_sidebar_position_and_size(target: &str) -> Result<(SidebarPosition, u16)> {
-    let config = crate::config::Config::load(None).unwrap_or_default();
-    let position = read_sidebar_position(&config);
-    let format = match position {
-        SidebarPosition::Left => "#{window_width}",
-        SidebarPosition::Top => "#{window_height}",
-    };
-    let window_extent: u16 = Cmd::new("tmux")
-        .args(&["display-message", "-t", target, "-p", format])
-        .run_and_capture_stdout()
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let size = effective_size_for(&config, position, window_extent);
-    Ok((position, size))
-}
-
-/// Resolve window ID from an optional argument, falling back to current window.
-fn resolve_target_window(window_id: Option<&str>) -> Result<String> {
-    match window_id {
-        Some(id) => Ok(id.to_string()),
-        None => Ok(Cmd::new("tmux")
-            .args(&["display-message", "-p", "#{window_id}"])
-            .run_and_capture_stdout()?
-            .trim()
-            .to_string()),
-    }
-}
-
-/// Sync sidebar into a window (called by tmux hooks for new windows/sessions).
+/// Sync sidebar into a window (called by tmux hooks for new windows/sessions,
+/// and on Zellij and Rex to place a missing sidebar).
 pub fn sync(window_id: Option<&str>) -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        let instance_id = mux.instance_id();
-        return zellij_panes::create_sidebar_in_active_tab(&instance_id);
-    }
-
-    let scope = current_scope();
-    if matches!(scope, SidebarScope::Off) {
+    let Some(host) = SidebarHost::detect() else {
         return Ok(());
+    };
+    match &host {
+        SidebarHost::Tmux(tmux) => tmux::sync(tmux, window_id),
+        SidebarHost::Zellij { instance_id } => placed::sync_zellij(instance_id),
+        SidebarHost::Rex(rex) => placed::sync_rex(rex),
     }
-
-    // Ensure daemon is running (may have auto-exited or crashed)
-    let _ = ensure_daemon_running();
-
-    let target = resolve_target_window(window_id)?;
-    if target.is_empty() {
-        return Ok(());
-    }
-
-    // Session filter: skip windows not in a scoped session (or on lookup failure)
-    if !apply_scope_filter(&scope, &target) {
-        return Ok(());
-    }
-
-    // Check if this window already has a sidebar
-    if find_sidebar_in_window(&target)? {
-        return Ok(());
-    }
-
-    let (position, size) = get_sidebar_position_and_size(&target)?;
-    create_sidebar_in_window(&target, position, size)?;
-
-    Ok(())
 }
 
 /// Reflow sidebar layout after a window resize (called by tmux hook).
-///
-/// Finds the sidebar pane in the target window and runs the layout tree
-/// reflow to keep the sidebar at the correct width and content panes balanced.
 pub fn reflow(window_id: Option<&str>) -> Result<()> {
-    let scope = current_scope();
-    if matches!(scope, SidebarScope::Off) {
-        return Ok(());
+    match SidebarHost::detect() {
+        Some(SidebarHost::Tmux(tmux)) => tmux::reflow(&tmux, window_id),
+        // Zellij and Rex have no layout reflow, and no host has no sidebars.
+        Some(SidebarHost::Zellij { .. } | SidebarHost::Rex(_)) | None => Ok(()),
     }
-
-    let target = resolve_target_window(window_id)?;
-    if target.is_empty() {
-        return Ok(());
-    }
-
-    // Session filter: skip windows not in a scoped session (or on lookup failure)
-    if !apply_scope_filter(&scope, &target) {
-        return Ok(());
-    }
-
-    // Find the sidebar pane ID in this window
-    let output = Cmd::new("tmux")
-        .args(&[
-            "list-panes",
-            "-t",
-            &target,
-            "-F",
-            "#{pane_id} #{@workmux_role}",
-        ])
-        .run_and_capture_stdout()?;
-
-    let sidebar_pane_id = output.lines().find_map(|line| {
-        let (id, role) = line.split_once(' ')?;
-        (role.trim() == SIDEBAR_ROLE_VALUE).then(|| id.to_string())
-    });
-
-    let Some(sidebar_pane_id) = sidebar_pane_id else {
-        return Ok(());
-    };
-
-    let (position, size) = get_sidebar_position_and_size(&target)?;
-
-    layout_tree::reflow_after_sidebar_add(&target, &sidebar_pane_id, position, size);
-    Ok(())
 }
 
 /// Request a sidebar refresh if the daemon is running.
 pub(crate) fn request_refresh_for(mux: &dyn crate::multiplexer::Multiplexer) {
-    signal_daemon_for(mux);
+    if let Ok(host) = SidebarHost::resolve(mux) {
+        signal_daemon(&host);
+    }
 }
 
 /// Run the sidebar daemon (called by the hidden `_sidebar-daemon` command).
@@ -1033,69 +331,10 @@ pub fn run_sidebar() -> Result<()> {
     runtime::run_sidebar()
 }
 
-/// Navigation action for sidebar hotkeys.
-pub enum NavAction {
-    Next,
-    Prev,
-    Jump(usize),
-}
-
-/// Compute the target index for a navigation action given the current index and list length.
-fn compute_nav_target(action: &NavAction, current_idx: Option<usize>, len: usize) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    Some(match action {
-        NavAction::Next => {
-            let i = current_idx.unwrap_or(len - 1);
-            if i >= len - 1 { 0 } else { i + 1 }
-        }
-        NavAction::Prev => {
-            let i = current_idx.unwrap_or(0);
-            if i == 0 { len - 1 } else { i - 1 }
-        }
-        NavAction::Jump(n) => {
-            let idx = n - 1;
-            if idx >= len {
-                return None;
-            }
-            idx
-        }
-    })
-}
-
-fn pane_window_ids() -> std::collections::HashMap<String, String> {
-    Cmd::new("tmux")
-        .args(&["list-panes", "-a", "-F", "#{pane_id}\t#{window_id}"])
-        .run_and_capture_stdout()
-        .ok()
-        .map(|output| {
-            output
-                .lines()
-                .filter_map(|line| {
-                    let (pane_id, window_id) = line.split_once('\t')?;
-                    Some((pane_id.to_string(), window_id.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn pane_session_ids() -> std::collections::HashMap<String, String> {
-    Cmd::new("tmux")
-        .args(&["list-panes", "-a", "-F", "#{pane_id}\t#{session_name}"])
-        .run_and_capture_stdout()
-        .ok()
-        .map(|output| {
-            output
-                .lines()
-                .filter_map(|line| {
-                    let (pane_id, session_name) = line.split_once('\t')?;
-                    Some((pane_id.to_string(), session_name.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Turn rule-based views on or off for every sidebar, or toggle them.
+pub fn set_views_enabled(mode: Option<&str>) -> Result<()> {
+    let (_, host) = sidebar_mux()?;
+    view::set_enabled(&host, mode)
 }
 
 fn parse_sidebar_filter_mode(raw: &str) -> Result<app::SidebarFilterMode> {
@@ -1106,33 +345,8 @@ fn parse_sidebar_filter_mode(raw: &str) -> Result<app::SidebarFilterMode> {
     }
 }
 
-fn read_sidebar_filter_mode() -> app::SidebarFilterMode {
-    let mux = create_backend(detect_backend());
-    if mux.name() == "zellij" {
-        if let Ok(state) = session_state::read(&mux.instance_id())
-            && let Some(mode) = state.filter
-        {
-            return parse_sidebar_filter_mode(&mode).unwrap_or_default();
-        }
-    } else if mux.name() == "tmux"
-        && let Ok(output) = Cmd::new("tmux")
-            .args(&["show-option", "-gqv", "@workmux_sidebar_filter"])
-            .run_and_capture_stdout()
-    {
-        let trimmed = output.trim();
-        if !trimmed.is_empty() {
-            return parse_sidebar_filter_mode(trimmed).unwrap_or_default();
-        }
-    }
-
-    if let Ok(store) = crate::state::StateStore::new()
-        && let Ok(settings) = store.load_settings()
-        && let Some(ref mode) = settings.sidebar_filter
-    {
-        return parse_sidebar_filter_mode(mode).unwrap_or_default();
-    }
-
-    app::SidebarFilterMode::default()
+fn read_sidebar_filter_mode(host: &SidebarHost) -> app::SidebarFilterMode {
+    preferences::filter_mode(host.store().filter())
 }
 
 /// Grouping accepted by the runtime override. `none` is the ungrouped list the
@@ -1163,228 +377,65 @@ pub(crate) fn group_by_option_value(
 /// A runtime choice outlives the session that made it, so without a way back
 /// an editor's `group_by` would silently stop taking effect.
 pub fn set_group_by(mode: Option<&str>, clear: bool) -> Result<()> {
-    let mux = sidebar_mux()?;
+    let (_, host) = sidebar_mux()?;
     let configured = crate::config::Config::load(None)
         .map(|cfg| cfg.sidebar.group_by())
         .unwrap_or_default();
 
-    let new_mode = if clear {
-        None
+    let grouping = if clear {
+        GroupingOverride::Unset
     } else {
-        match mode {
-            Some(m) => Some(parse_sidebar_group_by(m)?),
-            None => Some(match read_sidebar_group_by(configured) {
+        GroupingOverride::from_group_by(match mode {
+            Some(m) => parse_sidebar_group_by(m)?,
+            None => match host.store().grouping().resolve(configured) {
                 Some(_) => None,
                 None => configured.or(Some(crate::config::SidebarGroupBy::Project)),
-            }),
-        }
+            },
+        })
     };
 
-    if mux.name() == "zellij" {
-        session_state::update(&mux.instance_id(), |state| {
-            state.group_by = new_mode.map(|mode| group_by_option_value(mode).to_string());
-        })?;
-    } else {
-        match new_mode {
-            Some(mode) => Cmd::new("tmux")
-                .args(&[
-                    "set-option",
-                    "-g",
-                    "@workmux_sidebar_group_by",
-                    group_by_option_value(mode),
-                ])
-                .run()?,
-            None => Cmd::new("tmux")
-                .args(&["set-option", "-gu", "@workmux_sidebar_group_by"])
-                .run()?,
-        };
-    }
+    host.store().set_grouping(grouping)?;
 
     let store = crate::state::StateStore::new()?;
     let mut settings = store.load_settings()?;
-    settings.sidebar_group_by = new_mode.map(|mode| group_by_option_value(mode).to_string());
+    settings.sidebar_group_by = grouping.value().map(String::from);
     store.save_settings(&settings)?;
 
-    signal_daemon();
+    signal_daemon(&host);
     Ok(())
 }
 
-/// Grouping currently in effect: the backend override, else the persisted one,
-/// else what the config asks for.
-fn read_sidebar_group_by(
-    configured: Option<crate::config::SidebarGroupBy>,
-) -> Option<crate::config::SidebarGroupBy> {
-    let mux = create_backend(detect_backend());
-    if mux.name() == "zellij" {
-        if let Ok(state) = session_state::read(&mux.instance_id())
-            && let Some(mode) = state.group_by
-        {
-            return parse_sidebar_group_by(&mode).unwrap_or(configured);
-        }
-    } else if mux.name() == "tmux"
-        && let Ok(output) = Cmd::new("tmux")
-            .args(&["show-option", "-gqv", "@workmux_sidebar_group_by"])
-            .run_and_capture_stdout()
-    {
-        let trimmed = output.trim();
-        if !trimmed.is_empty() {
-            return parse_sidebar_group_by(trimmed).unwrap_or(configured);
-        }
-    }
-
-    if let Ok(store) = crate::state::StateStore::new()
-        && let Ok(settings) = store.load_settings()
-        && let Some(ref mode) = settings.sidebar_group_by
-    {
-        return parse_sidebar_group_by(mode).unwrap_or(configured);
-    }
-
-    configured
-}
-
-fn current_listed_window_pane<'a>(
-    panes: &'a [&str],
-    current_pane_id: &'a str,
-    current_window_id: &str,
-    pane_window_ids: &std::collections::HashMap<String, String>,
-) -> Option<&'a str> {
-    if panes.contains(&current_pane_id) {
-        return Some(current_pane_id);
-    }
-
-    panes.iter().copied().find(|pane_id| {
-        pane_window_ids
-            .get(*pane_id)
-            .is_some_and(|window_id| window_id == current_window_id)
-    })
-}
-
-fn navigation_anchor_pane<'a>(
-    panes: &'a [&str],
-    current_pane_id: &'a str,
-    current_window_id: &str,
-    pane_window_ids: &std::collections::HashMap<String, String>,
-) -> Option<&'a str> {
-    current_listed_window_pane(panes, current_pane_id, current_window_id, pane_window_ids)
-        .or(Some(current_pane_id).filter(|pane_id| panes.contains(pane_id)))
-}
-
-/// Navigate to an agent by reading the daemon's ordered agent list from tmux.
-/// Respects the sidebar filter mode: when set to "session", only navigates
-/// among agents in the current tmux session.
+/// Navigate to an agent in the daemon's ordered agent list. Respects the
+/// sidebar filter mode: when set to "session", only navigates among agents in
+/// the current session.
 pub fn navigate(action: NavAction) -> Result<()> {
-    let mux = sidebar_mux()?;
-    if mux.name() == "zellij" {
-        return navigate_zellij(mux.as_ref(), action);
+    let (mux, host) = sidebar_mux()?;
+    match &host {
+        SidebarHost::Tmux(tmux) => {
+            let context = tmux::navigation_context(tmux)?;
+            let target = navigation::select_target(&context, &action)?;
+            tmux::switch_client(tmux, &target)?;
+        }
+        SidebarHost::Zellij { .. } => {
+            let context = placed::navigation_context(&host, mux.as_ref())?;
+            let target = navigation::select_target(&context, &action)?;
+            mux.switch_to_pane(&target, None)?;
+        }
+        SidebarHost::Rex(rex) => placed::navigate_rex(&host, rex, &action)?,
     }
-
-    // Resolve the caller's window even if another client is focused elsewhere.
-    let current_window_id = view::current_window()?;
-    let current_window_id = current_window_id.as_str();
-    let caller_pane = std::env::var("TMUX_PANE").ok();
-    let current_pane_id = Cmd::new("tmux")
-        .args(&[
-            "display-message",
-            "-p",
-            "-t",
-            caller_pane.as_deref().unwrap_or(current_window_id),
-            "#{pane_id}",
-        ])
-        .run_and_capture_stdout()
-        .unwrap_or_default();
-    let current_pane_id = current_pane_id.trim();
-    let pane_window_ids = pane_window_ids();
-    let pane_session_ids = pane_session_ids();
-    let current_session = Cmd::new("tmux")
-        .args(&[
-            "display-message",
-            "-p",
-            "-t",
-            current_window_id,
-            "#{session_name}",
-        ])
-        .run_and_capture_stdout()
-        .unwrap_or_default();
-    let current_session = current_session.trim();
-
-    let agents_str = Cmd::new("tmux")
-        .args(&["show-option", "-gqv", "@workmux_sidebar_agents"])
-        .run_and_capture_stdout()
-        .unwrap_or_default();
-    let agents_str = agents_str.trim();
-
-    if agents_str.is_empty() {
-        anyhow::bail!("no sidebar agents found (is the sidebar running?)");
-    }
-
-    // Parse space-separated pane IDs
-    let mut panes: Vec<&str> = agents_str.split_whitespace().collect();
-
-    if panes.is_empty() {
-        anyhow::bail!("no sidebar agents found");
-    }
-
-    if let Some(scope) = view::read_scope(current_window_id) {
-        panes.retain(|pane| scope.pane_ids.contains(*pane));
-    }
-
-    // Apply session filter if active.
-    if read_sidebar_filter_mode() == app::SidebarFilterMode::Session {
-        panes.retain(|pane_id| {
-            pane_session_ids
-                .get(*pane_id)
-                .is_some_and(|session| session == current_session)
-        });
-    }
-
-    if panes.is_empty() {
-        anyhow::bail!("no matching agents found");
-    }
-
-    let current_anchor =
-        navigation_anchor_pane(&panes, current_pane_id, current_window_id, &pane_window_ids);
-    let current_idx =
-        current_anchor.and_then(|pane_id| panes.iter().position(|&pid| pid == pane_id));
-
-    let len = panes.len();
-    let target_idx = match &action {
-        NavAction::Jump(n) => compute_nav_target(&action, current_idx, len)
-            .ok_or_else(|| anyhow::anyhow!("agent {} out of range (1-{})", n, len))?,
-        _ => compute_nav_target(&action, current_idx, len)
-            .expect("len > 0 guarantees a result for Next/Prev"),
-    };
-
-    let target_pane = panes[target_idx];
-    Cmd::new("tmux")
-        .args(&["switch-client", "-t", target_pane])
-        .run()?;
-
-    signal_daemon();
+    signal_daemon(&host);
     Ok(())
 }
 
 /// Set sidebar filter mode from CLI. Toggles if no mode is given.
 pub fn set_filter_mode(mode: Option<&str>) -> Result<()> {
-    let mux = sidebar_mux()?;
+    let (_, host) = sidebar_mux()?;
     let new_mode = match mode {
         Some(m) => parse_sidebar_filter_mode(m)?,
-        None => read_sidebar_filter_mode().toggle(),
+        None => read_sidebar_filter_mode(&host).toggle(),
     };
 
-    if mux.name() == "zellij" {
-        session_state::update(&mux.instance_id(), |state| {
-            state.filter = Some(new_mode.as_str().to_string());
-        })?;
-    } else {
-        Cmd::new("tmux")
-            .args(&[
-                "set-option",
-                "-g",
-                "@workmux_sidebar_filter",
-                new_mode.as_str(),
-            ])
-            .run()?;
-    }
+    host.store().set_filter(new_mode)?;
 
     // Persist to settings.json
     let store = crate::state::StateStore::new()?;
@@ -1392,60 +443,13 @@ pub fn set_filter_mode(mode: Option<&str>) -> Result<()> {
     settings.sidebar_filter = Some(new_mode.as_str().to_string());
     store.save_settings(&settings)?;
 
-    signal_daemon();
+    signal_daemon(&host);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SidebarScope, windows_missing_sidebar};
-    use std::collections::HashSet;
-
-    #[test]
-    fn heal_picks_only_in_scope_windows_without_sidebar() {
-        let windows = "@1 $0 200\n@2 $0 180\n@3 $1 150\n@4 $2 100\n";
-        let with_sidebar: HashSet<&str> = ["@1"].into_iter().collect();
-        let optouts: HashSet<String> = ["$2".to_string()].into_iter().collect();
-        let got = windows_missing_sidebar(&SidebarScope::Global, &optouts, windows, &with_sidebar);
-        assert_eq!(got, vec![("@2", 180), ("@3", 150)]);
-
-        let ids: HashSet<String> = ["$1".to_string()].into_iter().collect();
-        let got = windows_missing_sidebar(
-            &SidebarScope::Sessions(ids),
-            &HashSet::new(),
-            windows,
-            &with_sidebar,
-        );
-        assert_eq!(got, vec![("@3", 150)]);
-
-        assert!(
-            windows_missing_sidebar(&SidebarScope::Off, &HashSet::new(), windows, &with_sidebar)
-                .is_empty()
-        );
-    }
-
     use super::*;
-
-    #[test]
-    fn parses_session_id_set() {
-        let ids = parse_session_id_set("$2  $0\n$1");
-        assert_eq!(ids.len(), 3);
-        assert!(ids.contains("$0"));
-        assert!(ids.contains("$1"));
-        assert!(ids.contains("$2"));
-    }
-
-    #[test]
-    fn empty_scope_with_enabled_flag_is_global() {
-        assert_eq!(parse_scope("", true), SidebarScope::Global);
-        assert_eq!(parse_scope("", false), SidebarScope::Off);
-    }
-
-    #[test]
-    fn serializes_session_id_set_deterministically() {
-        let ids = parse_session_id_set("$2 $0 $1");
-        assert_eq!(serialize_session_id_set(&ids), "$0 $1 $2");
-    }
 
     #[test]
     fn parse_sidebar_group_by_accepts_every_runtime_value() {
@@ -1479,70 +483,6 @@ mod tests {
     #[test]
     fn parse_sidebar_filter_mode_rejects_invalid_values() {
         assert!(parse_sidebar_filter_mode("sessoin").is_err());
-    }
-
-    #[test]
-    fn next_wraps_from_last_to_first() {
-        assert_eq!(compute_nav_target(&NavAction::Next, Some(2), 3), Some(0));
-    }
-
-    #[test]
-    fn next_advances_normally() {
-        assert_eq!(compute_nav_target(&NavAction::Next, Some(0), 3), Some(1));
-        assert_eq!(compute_nav_target(&NavAction::Next, Some(1), 3), Some(2));
-    }
-
-    #[test]
-    fn next_without_current_wraps_from_last() {
-        // No current window match: starts from last, wraps to first
-        assert_eq!(compute_nav_target(&NavAction::Next, None, 3), Some(0));
-    }
-
-    #[test]
-    fn prev_wraps_from_first_to_last() {
-        assert_eq!(compute_nav_target(&NavAction::Prev, Some(0), 3), Some(2));
-    }
-
-    #[test]
-    fn prev_goes_back_normally() {
-        assert_eq!(compute_nav_target(&NavAction::Prev, Some(2), 3), Some(1));
-        assert_eq!(compute_nav_target(&NavAction::Prev, Some(1), 3), Some(0));
-    }
-
-    #[test]
-    fn prev_without_current_wraps_to_last() {
-        // No current window match: starts from 0, wraps to last
-        assert_eq!(compute_nav_target(&NavAction::Prev, None, 3), Some(2));
-    }
-
-    #[test]
-    fn jump_converts_1_indexed_to_0_indexed() {
-        assert_eq!(compute_nav_target(&NavAction::Jump(1), None, 3), Some(0));
-        assert_eq!(compute_nav_target(&NavAction::Jump(2), None, 3), Some(1));
-        assert_eq!(compute_nav_target(&NavAction::Jump(3), None, 3), Some(2));
-    }
-
-    #[test]
-    fn jump_out_of_range_returns_none() {
-        assert_eq!(compute_nav_target(&NavAction::Jump(4), None, 3), None);
-        assert_eq!(compute_nav_target(&NavAction::Jump(10), None, 3), None);
-    }
-
-    #[test]
-    fn empty_list_returns_none() {
-        assert_eq!(compute_nav_target(&NavAction::Next, None, 0), None);
-        assert_eq!(compute_nav_target(&NavAction::Prev, None, 0), None);
-        assert_eq!(compute_nav_target(&NavAction::Jump(1), None, 0), None);
-    }
-
-    #[test]
-    fn single_agent_next_stays() {
-        assert_eq!(compute_nav_target(&NavAction::Next, Some(0), 1), Some(0));
-    }
-
-    #[test]
-    fn single_agent_prev_stays() {
-        assert_eq!(compute_nav_target(&NavAction::Prev, Some(0), 1), Some(0));
     }
 
     #[test]
@@ -1644,99 +584,5 @@ mod tests {
         let mut config = crate::config::Config::default();
         config.sidebar.width = Some(crate::config::SidebarWidth::Absolute(80));
         assert_eq!(resolve_width_for(&config, 100, None), 80);
-    }
-
-    #[test]
-    fn current_window_falls_back_to_listed_agent_pane() {
-        let panes = vec!["%1", "%2"];
-        let pane_window_ids = std::collections::HashMap::from([
-            ("%1".to_string(), "@10".to_string()),
-            ("%2".to_string(), "@20".to_string()),
-        ]);
-
-        assert_eq!(
-            current_listed_window_pane(&panes, "%99", "@20", &pane_window_ids),
-            Some("%2")
-        );
-    }
-
-    #[test]
-    fn current_listed_pane_wins_over_window_fallback() {
-        let panes = vec!["%1", "%2"];
-        let pane_window_ids = std::collections::HashMap::from([
-            ("%1".to_string(), "@10".to_string()),
-            ("%2".to_string(), "@10".to_string()),
-        ]);
-
-        assert_eq!(
-            current_listed_window_pane(&panes, "%2", "@10", &pane_window_ids),
-            Some("%2")
-        );
-    }
-
-    #[test]
-    fn navigation_anchor_uses_agent_in_current_window() {
-        let panes = vec!["%1", "%2"];
-        let pane_window_ids = std::collections::HashMap::from([
-            ("%sidebar".to_string(), "@10".to_string()),
-            ("%1".to_string(), "@10".to_string()),
-            ("%2".to_string(), "@20".to_string()),
-        ]);
-
-        assert_eq!(
-            navigation_anchor_pane(&panes, "%sidebar", "@10", &pane_window_ids),
-            Some("%1")
-        );
-    }
-
-    #[test]
-    fn navigation_anchor_prefers_current_agent_pane() {
-        let panes = vec!["%1", "%2"];
-        let pane_window_ids = std::collections::HashMap::from([
-            ("%1".to_string(), "@10".to_string()),
-            ("%2".to_string(), "@10".to_string()),
-        ]);
-
-        assert_eq!(
-            navigation_anchor_pane(&panes, "%2", "@10", &pane_window_ids),
-            Some("%2")
-        );
-    }
-
-    #[test]
-    fn next_from_sidebar_in_filtered_two_window_session_advances_to_other_window() {
-        let panes = vec!["%0", "%317"];
-        let pane_window_ids = std::collections::HashMap::from([
-            ("%sidebar".to_string(), "@0".to_string()),
-            ("%0".to_string(), "@0".to_string()),
-            ("%317".to_string(), "@33".to_string()),
-        ]);
-
-        let current_idx = navigation_anchor_pane(&panes, "%sidebar", "@0", &pane_window_ids)
-            .and_then(|pane_id| panes.iter().position(|&pid| pid == pane_id));
-
-        assert_eq!(current_idx, Some(0));
-        assert_eq!(
-            compute_nav_target(&NavAction::Next, current_idx, panes.len()),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn next_from_agent_in_filtered_two_window_session_advances_to_other_window() {
-        let panes = vec!["%0", "%317"];
-        let pane_window_ids = std::collections::HashMap::from([
-            ("%0".to_string(), "@0".to_string()),
-            ("%317".to_string(), "@33".to_string()),
-        ]);
-
-        let current_idx = navigation_anchor_pane(&panes, "%0", "@0", &pane_window_ids)
-            .and_then(|pane_id| panes.iter().position(|&pid| pid == pane_id));
-
-        assert_eq!(current_idx, Some(0));
-        assert_eq!(
-            compute_nav_target(&NavAction::Next, current_idx, panes.len()),
-            Some(1)
-        );
     }
 }

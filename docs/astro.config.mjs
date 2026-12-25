@@ -159,6 +159,7 @@ export default defineConfig({
             { label: "kitty", slug: "guide/kitty" },
             { label: "WezTerm", slug: "guide/wezterm" },
             { label: "Zellij", slug: "guide/zellij" },
+            { label: "Rex", slug: "guide/rex" },
           ],
         },
         {
@@ -167,6 +168,7 @@ export default defineConfig({
             { label: "Session mode", slug: "guide/session-mode" },
             { label: "direnv", slug: "guide/direnv" },
             { label: "Monorepos", slug: "guide/monorepos" },
+            { label: "Jujutsu (jj)", slug: "guide/jj" },
             {
               label: "Git worktree caveats",
               slug: "guide/git-worktree-caveats",

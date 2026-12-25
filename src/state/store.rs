@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{info, trace, warn};
+use tracing::{debug, trace, warn};
 
 use super::sent::TurnFence;
 use super::types::{AgentState, GlobalSettings, PaneKey};
@@ -251,6 +251,8 @@ fn read_agent_with_revision(path: &Path) -> Result<Option<(AgentState, FileRevis
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoveryAgentChoice {
     pub command: String,
+    /// Conversation the agent reported, resumable by ID for some agents.
+    pub session_id: Option<String>,
     updated_ts: u64,
     source_rank: u8,
 }
@@ -270,6 +272,7 @@ impl RecoveryAgentChoice {
         };
         Some(Self {
             command,
+            session_id: state.agent_session_id.clone(),
             updated_ts: state.updated_ts,
             source_rank,
         })
@@ -678,6 +681,7 @@ impl StateStore {
         };
         state.status = None;
         state.status_ts = None;
+        state.status_token = None;
         if clear_prompt {
             state.prompt = None;
         }
@@ -1399,6 +1403,26 @@ impl StateStore {
         self.reconcile_agents_for_context(all_agents, mux, &instance, false, true)
     }
 
+    /// Like [`StateStore::load_all_reconciled_agents`], reconciling against a
+    /// live pane snapshot the caller already fetched.
+    pub(crate) fn load_all_reconciled_agents_from_snapshot(
+        &self,
+        mux: &dyn crate::multiplexer::Multiplexer,
+        live_panes: &HashMap<String, crate::multiplexer::LivePaneInfo>,
+        current_boot_id: Option<&str>,
+    ) -> Result<Vec<crate::multiplexer::AgentPane>> {
+        let all_agents = self.list_all_agents()?;
+        let instance = mux.instance_id();
+        self.reconcile_agents_from_snapshot(
+            all_agents,
+            mux,
+            &instance,
+            live_panes,
+            current_boot_id,
+            true,
+        )
+    }
+
     /// Observe reconciled agents together with the complete state-file census.
     pub fn load_reconciled_agent_report(
         &self,
@@ -1452,16 +1476,8 @@ impl StateStore {
         strict_server_identity: bool,
         prune_stale: bool,
     ) -> Result<Vec<crate::multiplexer::AgentPane>> {
-        let live_panes = if strict_server_identity {
-            mux.get_all_live_pane_info_strict()?
-        } else {
-            mux.get_all_live_pane_info()?
-        };
-        let current_boot_id = if strict_server_identity {
-            mux.server_boot_id()?
-        } else {
-            mux.server_boot_id().unwrap_or(None)
-        };
+        let (live_panes, current_boot_id) =
+            mux.get_all_live_pane_info_with_boot_id(strict_server_identity)?;
         self.reconcile_agents_from_snapshot(
             all_agents,
             mux,
@@ -1545,7 +1561,7 @@ impl StateStore {
                         );
                         valid_agents.push(agent_pane);
                     } else {
-                        info!(pane_id, "reconcile: agent pane no longer exists");
+                        debug!(pane_id, "reconcile: agent pane no longer exists");
                         if prune_stale {
                             self.delete_agent(&state.pane_key)?;
                             let _ = mux.clear_status(&state.pane_key.pane_id);
@@ -1561,7 +1577,7 @@ impl StateStore {
                         );
                     } else {
                         // PID mismatch - pane ID was recycled by a new process
-                        info!(
+                        debug!(
                             pane_id,
                             stored_pid = state.pane_pid,
                             live_pid = live.pid.unwrap_or(0),
@@ -1587,7 +1603,7 @@ impl StateStore {
                         );
                     } else {
                         // Command changed - agent exited (e.g., "node" -> "zsh")
-                        info!(
+                        debug!(
                             pane_id,
                             stored_command = state.command,
                             live_command = live.current_command.as_deref().unwrap_or(""),
@@ -1768,6 +1784,8 @@ mod tests {
             agent_session_id: None,
             prompt: None,
             remote: None,
+            status_token: None,
+            owner: None,
         }
     }
 
@@ -1981,6 +1999,36 @@ mod tests {
 
         // Should not error
         store.delete_agent(&key).unwrap();
+    }
+
+    #[test]
+    fn compaction_keeps_session_id_of_newest_agent_per_workdir() {
+        let (store, _dir) = test_store();
+        let mut older = test_agent_state(tmux_pane_key("%1"));
+        older.boot_id = Some("old".into());
+        older.agent_kind = Some("claude".into());
+        older.agent_session_id = Some("older-session".into());
+        older.updated_ts = 10;
+        let mut newer = older.clone();
+        newer.pane_key = tmux_pane_key("%2");
+        newer.agent_session_id = Some("newer-session".into());
+        newer.updated_ts = 20;
+        store.upsert_agent(&older).unwrap();
+        store.upsert_agent(&newer).unwrap();
+
+        store
+            .compact_context("tmux", "default", Some("new"))
+            .unwrap();
+
+        let records = store.resurrection_snapshot("tmux", "default").unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(matches!(
+            records[0].source,
+            AgentStateSource::Recovery { .. }
+        ));
+        let choice = RecoveryAgentChoice::from_state(&records[0].state).unwrap();
+        assert_eq!(choice.command, "claude");
+        assert_eq!(choice.session_id.as_deref(), Some("newer-session"));
     }
 
     #[test]

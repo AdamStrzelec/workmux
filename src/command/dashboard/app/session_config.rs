@@ -592,7 +592,11 @@ impl SessionConfigEditor {
         };
         if self.worktree_dir.needs_write() {
             if let Some(dir) = self.worktree_dir.target() {
-                crate::util::expand_worktree_dir(dir, &self.repo_root)?;
+                crate::workflow::worktree_dir::expand_template(
+                    dir,
+                    &self.repo_root,
+                    home::home_dir().as_deref(),
+                )?;
             }
             updated = render_worktree_dir_text(&updated, self.worktree_dir.target())?;
         }
@@ -828,7 +832,12 @@ impl App {
             return;
         }
         let root = editor.repo_root.clone();
-        let result = crate::util::expand_worktree_dir(&template, &root).and_then(|to_dir| {
+        let result = crate::workflow::worktree_dir::expand_template(
+            &template,
+            &root,
+            home::home_dir().as_deref(),
+        )
+        .and_then(|to_dir| {
             let locked = crate::workflow::worktree_dir::list_locked_worktrees(&root);
             let candidates: Vec<MoveCandidate> =
                 crate::workflow::worktree_dir::list_worktree_paths(&root)

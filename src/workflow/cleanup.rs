@@ -72,8 +72,12 @@ fn run_pre_remove_hooks(
 /// Handles both legacy fixed names and timestamped names:
 /// workmux-prompt-{name}.md and workmux-prompt-{name}-{timestamp}.md
 fn cleanup_prompt_files(branch_name: &str) {
+    let safe_branch_name = super::setup::sanitize_branch_for_filename(branch_name);
+    if safe_branch_name.is_empty() {
+        return;
+    }
     let temp_dir = std::env::temp_dir();
-    let prefix = format!("workmux-prompt-{}", branch_name);
+    let prefix = format!("workmux-prompt-{}", safe_branch_name);
     if let Ok(entries) = std::fs::read_dir(&temp_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -227,7 +231,7 @@ pub struct CleanupOptions {
     pub show_hook_output: bool,
 }
 
-fn capture_worktree_identity(
+pub(super) fn capture_worktree_identity(
     worktree_path: &Path,
     expected_common_dir: &Path,
 ) -> Result<Option<WorktreeCleanupIdentity>> {
@@ -371,20 +375,56 @@ fn quarantine_worktree(
     Ok(pending)
 }
 
+struct RemovalPolicy<'a> {
+    force: bool,
+    marked: Option<&'a super::remove::MarkedWorktree>,
+}
+
 fn perform_destructive_cleanup(
     worktree_path: &Path,
     expected: Option<QuarantineIdentity<'_>>,
     branch_name: &str,
     handle: &str,
     keep_branch: bool,
-    force: bool,
+    policy: RemovalPolicy<'_>,
     git_common_dir: &Path,
 ) -> Result<()> {
+    let RemovalPolicy { force, marked } = policy;
     let linked_admin_dir = match expected {
         Some(expected) => expected.admin_dir.map(Path::to_path_buf),
         None => git::linked_worktree_registration_in(worktree_path, git_common_dir)?,
     };
-    if let Some(admin_dir) = linked_admin_dir {
+    let workspace =
+        git::get_worktree_meta_in(handle, crate::jj::BOOKMARK_META_KEY, Some(git_common_dir));
+    let jj_root = crate::jj::repo_root_for_common_dir(git_common_dir);
+    let jj = match (workspace.as_deref(), jj_root.as_deref()) {
+        (Some(bookmark), Some(main)) => {
+            anyhow::ensure!(
+                bookmark == branch_name,
+                "Workspace bookmark identity changed"
+            );
+            crate::jj::verify_workspace_path(main, handle, worktree_path)?;
+            if !force {
+                crate::jj::check_removal(worktree_path, bookmark, keep_branch)?;
+            }
+            let deletion = if keep_branch {
+                None
+            } else {
+                crate::jj::removal_ref(main, handle, bookmark)?
+            };
+            Some((main, deletion))
+        }
+        (Some(_), None) => anyhow::bail!("Missing jj repository"),
+        (None, _) if worktree_path.join(".jj").try_exists()? => {
+            anyhow::bail!("Missing workmux registration for jj workspace")
+        }
+        _ => None,
+    };
+    if let Some(target) = marked {
+        anyhow::ensure!(jj.is_none(), "Workspace registration changed");
+        // Hooks and processes exiting with the mux window may have written files.
+        target.validate(keep_branch)?;
+    } else if let Some(admin_dir) = linked_admin_dir {
         // A linked-worktree lock prevents pruning. Removing it before quarantine
         // leaves the original worktree path available if the operation fails.
         let locked_file = admin_dir.join("locked");
@@ -417,9 +457,34 @@ fn perform_destructive_cleanup(
             worktree_path.display()
         );
     }
-    if !keep_branch {
-        git::delete_branch_in(branch_name, force, git_common_dir)
-            .context("Failed to delete local branch")?;
+    if let Some((main, deletion)) = jj {
+        anyhow::ensure!(
+            !worktree_path.try_exists()?,
+            "Workspace path reused during cleanup"
+        );
+        crate::jj::verify_workspace_path(main, handle, worktree_path)?;
+        if let Some(id) = deletion {
+            crate::cmd::Cmd::new("git")
+                .workdir(main)
+                .args(&[
+                    "update-ref",
+                    "-d",
+                    &format!("refs/heads/{branch_name}"),
+                    &id,
+                ])
+                .run()
+                .context("Bookmark changed during cleanup; quarantine retained")?;
+        }
+        crate::jj::forget_workspace(main, handle)?;
+    } else if !keep_branch {
+        if let Some(target) = marked {
+            target
+                .delete_branch()
+                .context("Worktree quarantined, branch removal incomplete")?;
+        } else {
+            git::delete_branch_in(branch_name, force, git_common_dir)
+                .context("Failed to delete local branch")?;
+        }
     }
     git::remove_worktree_meta_at(handle, git_common_dir)
         .context("Failed to remove Workmux metadata after Git cleanup")?;
@@ -439,7 +504,15 @@ pub fn cleanup(
     worktree_path: &Path,
     options: CleanupOptions,
 ) -> Result<CleanupResult> {
-    cleanup_impl(context, branch_name, handle, worktree_path, options, false)
+    cleanup_impl(
+        context,
+        branch_name,
+        handle,
+        worktree_path,
+        options,
+        false,
+        None,
+    )
 }
 
 pub fn cleanup_headless(
@@ -449,16 +522,25 @@ pub fn cleanup_headless(
     worktree_path: &Path,
     options: CleanupOptions,
 ) -> Result<CleanupResult> {
-    cleanup_impl(context, branch_name, handle, worktree_path, options, true)
+    cleanup_impl(
+        context,
+        branch_name,
+        handle,
+        worktree_path,
+        options,
+        true,
+        None,
+    )
 }
 
-fn cleanup_impl(
+pub(super) fn cleanup_impl(
     context: &WorkflowContext,
     branch_name: &str,
     handle: &str,
     worktree_path: &Path,
     options: CleanupOptions,
     force_headless: bool,
+    marked: Option<&super::remove::MarkedWorktree>,
 ) -> Result<CleanupResult> {
     let CleanupOptions {
         force,
@@ -524,7 +606,7 @@ fn cleanup_impl(
             branch_name,
             handle,
             keep_branch,
-            force,
+            RemovalPolicy { force, marked },
             &context.git_common_dir,
         )?;
         return Ok(CleanupResult {
@@ -591,6 +673,10 @@ fn cleanup_impl(
         None
     };
     let running_inside_target = current_matching_target.is_some();
+    anyhow::ensure!(
+        marked.is_none() || !running_inside_target,
+        "Remove the dashboard's own window or session individually"
+    );
     let current_pane_id = if mux_running {
         context.mux.current_pane_id()
     } else {
@@ -654,7 +740,7 @@ fn cleanup_impl(
             branch_name,
             handle,
             keep_branch,
-            force,
+            RemovalPolicy { force, marked },
             &context.git_common_dir,
         )?;
         Ok(())
@@ -970,7 +1056,10 @@ fn run_deferred_cleanup_worker_inner(
         &cleanup.branch_name,
         &cleanup.handle,
         cleanup.keep_branch,
-        cleanup.force,
+        RemovalPolicy {
+            force: cleanup.force,
+            marked: None,
+        },
         &cleanup.expected_identity.repository.common_dir,
     )
 }

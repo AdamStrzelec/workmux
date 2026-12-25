@@ -617,34 +617,38 @@ class TestBaseBranchConfig:
         )
         assert result.stdout.strip() == base_branch
 
-    def test_dashboard_add_without_config_uses_current_branch(
+    def test_dashboard_add_without_config_uses_default_branch(
         self,
         mux_server: MuxEnvironment,
         workmux_exe_path: Path,
         mux_repo_path: Path,
     ):
-        """Dashboard add should fall back to current branch when base_branch is unset."""
+        """Dashboard add should use the default branch when base_branch is unset."""
         env = mux_server
-        base_branch = "dashboard-current-base"
-        new_branch = "dashboard-current-created"
-        commit_msg = "Commit on dashboard current base"
+        new_branch = "dashboard-default-created"
+        commit_msg = "Commit on default branch"
+        current_msg = "Commit on current branch"
 
-        env.run_command(["git", "checkout", "-b", base_branch], cwd=mux_repo_path)
         create_commit(env, mux_repo_path, commit_msg)
+        env.run_command(
+            ["git", "checkout", "-b", "dashboard-current"], cwd=mux_repo_path
+        )
+        create_commit(env, mux_repo_path, current_msg)
 
         expected_file = file_for_commit(
             get_worktree_path(mux_repo_path, new_branch), commit_msg
         )
-        self._add_from_dashboard(
+        worktree_path = self._add_from_dashboard(
             env, workmux_exe_path, mux_repo_path, new_branch, expected_file
         )
 
         assert expected_file.exists()
+        assert not file_for_commit(worktree_path, current_msg).exists()
         result = env.run_command(
             ["git", "config", "--local", f"branch.{new_branch}.workmux-base"],
             cwd=mux_repo_path,
         )
-        assert result.stdout.strip() == base_branch
+        assert result.stdout.strip() == "main"
 
     def test_empty_config_base_branch_falls_back_to_current_branch(
         self,

@@ -280,6 +280,21 @@ enum Commands {
         ws_id: String,
         id: String,
     },
+    #[command(name = "_notify-status", hide = true)]
+    NotifyStatus {
+        #[arg(long)]
+        backend: String,
+        #[arg(long, allow_hyphen_values = true)]
+        instance: String,
+        #[arg(long, allow_hyphen_values = true)]
+        pane: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long, value_enum)]
+        event: crate::notifications::DesktopEvent,
+        #[arg(long)]
+        delay_ms: u64,
+    },
     #[command(name = "_deferred-cleanup", hide = true)]
     DeferredCleanup {
         #[arg(long, allow_hyphen_values = true)]
@@ -569,9 +584,13 @@ enum Commands {
     /// List all worktrees
     #[command(visible_alias = "ls")]
     List {
-        /// Show PR status for each worktree (requires gh CLI)
+        /// Show GitHub PR (gh) or GitLab MR (glab) status for each worktree
         #[arg(long)]
         pr: bool,
+
+        /// Forge for --pr (detects gitlab.com per repository, otherwise GitHub)
+        #[arg(long, value_enum, requires = "pr")]
+        forge: Option<Forge>,
 
         /// Output as JSON
         #[arg(long)]
@@ -600,20 +619,27 @@ enum Commands {
     /// those by pane ID. Failures print a stable error name and exit with
     /// its code: agent_waiting (3), ambiguous_target (4), agent_not_found
     /// (5), send_stalled (6), agent_gone (7), agent_status_unknown (8),
-    /// timeout (124).
+    /// skill_unsupported (9), timeout (124).
     Send {
         /// Worktree name (supports cross-project with project:handle
         /// syntax), or an agent's pane ID
         #[arg(value_parser = AgentTargetParser::new())]
         name: String,
 
-        /// Text to send (reads from --file or stdin if omitted)
+        /// Text to send (reads from --file or stdin if omitted); with
+        /// --skill, the skill's arguments
         #[arg(conflicts_with = "file")]
         text: Option<String>,
 
         /// Read prompt from file
-        #[arg(short, long, conflicts_with = "text")]
+        #[arg(short, long, conflicts_with_all = ["text", "skill"])]
         file: Option<String>,
+
+        /// Invoke the skill NAME in the agent's own syntax: /NAME in Claude
+        /// Code, Gemini, and OpenCode, /skill:NAME in Pi and Oh My Pi, $NAME
+        /// in Codex. Other agents are refused (skill_unsupported)
+        #[arg(long, value_name = "NAME", value_parser = parse_skill_name)]
+        skill: Option<String>,
 
         /// Confirm the agent acted on the prompt, then wait for an --until
         /// status. An agent that was not working must show activity within
@@ -902,6 +928,10 @@ enum Commands {
         /// Only install skills
         #[arg(long)]
         skills: bool,
+        /// Run without prompting: install everything and replace locally
+        /// modified bundled skills. Works without a terminal.
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Remove agent status tracking hooks, skills, and cache/state dirs
@@ -921,9 +951,9 @@ enum Commands {
     /// Update workmux to the latest version
     Update,
 
-    /// Control a live agent status sidebar in tmux or Zellij
+    /// Control a live agent status sidebar in tmux, Zellij or Rex
     Sidebar {
-        /// Scope tmux to this session; Zellij is always scoped to its current session
+        /// Scope tmux or Rex to this session; Zellij is always scoped to its current session
         #[arg(short = 's', long)]
         session: bool,
 
@@ -992,6 +1022,12 @@ enum Commands {
     Claude {
         #[command(subcommand)]
         command: ClaudeCommands,
+    },
+
+    /// Bundled skills
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
     },
 
     /// Manage sandbox settings
@@ -1148,6 +1184,37 @@ enum ClaudeCommands {
     Prune,
 }
 
+#[derive(Subcommand)]
+enum SkillCommands {
+    /// Print a bundled skill's instructions, for an agent to follow
+    ///
+    /// Works in any agent, whatever its skill syntax, and regardless of
+    /// whether the skill is installed or allows model invocation. A
+    /// customized installed copy takes precedence over the bundled one.
+    Show {
+        /// Skill name (merge, rebase, worktree, coordinator, open-pr, workmux)
+        name: String,
+
+        /// Arguments, substituted for $ARGUMENTS in the skill
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+/// A skill name as agents name skill directories: letters, digits, `-`,
+/// `_`, and `:` for plugin namespaces.
+fn parse_skill_name(name: &str) -> std::result::Result<String, String> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'));
+    if valid {
+        Ok(name.to_string())
+    } else {
+        Err("a skill name has only letters, digits, '-', '_', and ':'".to_string())
+    }
+}
+
 fn is_headless_add(cmd: &Commands) -> bool {
     matches!(cmd, Commands::Add { headless: true, .. })
 }
@@ -1281,6 +1348,23 @@ pub fn run() -> Result<()> {
     let remotes_configured = !cfg.remotes.is_empty();
 
     let result = match cli.command {
+        Commands::NotifyStatus {
+            backend,
+            instance,
+            pane,
+            token,
+            event,
+            delay_ms,
+        } => crate::notifications::run_status_worker(
+            crate::state::PaneKey {
+                backend,
+                instance,
+                pane_id: pane,
+            },
+            &token,
+            event,
+            std::time::Duration::from_millis(delay_ms),
+        ),
         Commands::DeferredCleanup {
             worktree_path,
             branch_name,
@@ -1459,10 +1543,11 @@ pub fn run() -> Result<()> {
         }
         Commands::List {
             pr,
+            forge,
             json,
             all,
             filter,
-        } => command::list::run(pr, json, all, &filter),
+        } => command::list::run(pr, forge, json, all, &filter),
         Commands::Path { name } => {
             reject_remote("path", [&name])?;
             command::path::run(&name)
@@ -1471,6 +1556,7 @@ pub fn run() -> Result<()> {
             name,
             text,
             file,
+            skill,
             wait,
             until,
             timeout,
@@ -1490,7 +1576,17 @@ pub fn run() -> Result<()> {
             } else {
                 None
             };
-            command::send::run(&name, text.as_deref(), file.as_deref(), wait)
+            let content = match &skill {
+                Some(skill) => command::send::Content::Skill {
+                    name: skill,
+                    args: text.as_deref().unwrap_or(""),
+                },
+                None => command::send::Content::Text {
+                    text: text.as_deref(),
+                    file: file.as_deref(),
+                },
+            };
+            command::send::run(&name, content, wait)
         }
         Commands::Shell { name, host } => command::shell::run(name.as_deref(), host),
         Commands::Capture { name, lines } => command::capture::run(&name, lines),
@@ -1578,7 +1674,7 @@ pub fn run() -> Result<()> {
             force,
             ..
         } => crate::config::Config::init(worktree_dir.as_deref(), force),
-        Commands::Setup { hooks, skills } => command::setup::run(hooks, skills),
+        Commands::Setup { hooks, skills, yes } => command::setup::run(hooks, skills, yes),
         Commands::Uninstall { dry_run } => command::uninstall::run(dry_run),
         Commands::Docs => command::docs::run(),
         Commands::Changelog => command::changelog::run(),
@@ -1624,7 +1720,7 @@ pub fn run() -> Result<()> {
                 command::sidebar::navigate(command::sidebar::NavAction::Jump(index as usize))
             }
             Some(SidebarAction::View { mode }) => {
-                command::sidebar::view::set_enabled(mode.as_deref())
+                command::sidebar::set_views_enabled(mode.as_deref())
             }
             Some(SidebarAction::Filter { mode }) => {
                 command::sidebar::set_filter_mode(mode.as_deref())
@@ -1662,6 +1758,12 @@ pub fn run() -> Result<()> {
         Commands::Config(args) => command::config::run(args),
         Commands::Claude { command } => match command {
             ClaudeCommands::Prune => prune_claude_config(),
+        },
+        Commands::Skill { command } => match command {
+            SkillCommands::Show { name, args } => {
+                print!("{}", crate::skills::instructions(&name, &args.join(" "))?);
+                Ok(())
+            }
         },
         Commands::Sandbox(args) => command::sandbox::run(args),
         Commands::Remote(args) => command::remote::run(args),
@@ -1801,6 +1903,232 @@ fn print_bash_dynamic_completion() {
 
 fn print_fish_dynamic_completion() {
     print!("{}", include_str!("scripts/completions/fish_dynamic.fish"));
+}
+
+/// Subcommands of `workmux hunk`.
+#[derive(Debug, Subcommand)]
+pub enum HunkCommand {
+    /// List hunks of the working-tree diff with stable IDs
+    List {
+        /// List staged hunks (git diff --cached)
+        #[arg(long)]
+        staged: bool,
+        /// Only hunks of this file
+        #[arg(long)]
+        file: Option<String>,
+        /// List hunks of a commit instead
+        #[arg(long, conflicts_with = "staged")]
+        commit: Option<String>,
+        /// Show every line with its hunk-relative number
+        #[arg(long)]
+        full: bool,
+        /// Show which commit introduced each line (takes precedence over --full)
+        #[arg(long)]
+        blame: bool,
+    },
+    /// Show one hunk with line numbers
+    Show {
+        id: String,
+        /// Look the hunk up in this commit
+        #[arg(long)]
+        commit: Option<String>,
+    },
+    /// Stage hunks by ID
+    Stage {
+        ids: Vec<String>,
+        /// Hunk-relative line range (e.g. 5-30), single hunk only
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Unstage hunks by ID
+    Unstage {
+        ids: Vec<String>,
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Discard working-tree changes of hunks (not recoverable)
+    Discard {
+        ids: Vec<String>,
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Commit hunks (IDs may carry ranges, e.g. abc1234:5-10)
+    Commit {
+        /// Commit message
+        #[arg(short, long)]
+        message: String,
+        ids: Vec<String>,
+    },
+    /// Reverse-apply hunks of an earlier commit onto the working tree
+    Undo {
+        ids: Vec<String>,
+        /// Commit the hunks come from (see 'hunk list --commit')
+        #[arg(long)]
+        from: String,
+        /// Hunk-relative line range (e.g. 5-30), single hunk only
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Fold the staged changes into an earlier commit
+    Amend {
+        /// Commit to amend (HEAD, a SHA, HEAD~2, ...)
+        commit: String,
+        /// Allow rewriting a commit that is already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Change the message of an earlier commit
+    Reword {
+        /// Commit to reword (HEAD, a SHA, HEAD~2, ...)
+        commit: String,
+        /// New message; repeat for subject and body paragraphs
+        #[arg(short, long, required = true)]
+        message: Vec<String>,
+        /// Allow rewriting a commit that is already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Fold existing commits (default: HEAD) into an earlier commit
+    Fold {
+        /// Commit that receives the changes
+        target: String,
+        /// Commits to fold in (default: HEAD)
+        #[arg(long, num_args = 1..)]
+        from: Vec<String>,
+        /// Allow rewriting commits that are already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Combine COMMIT through HEAD into a single commit
+    Squash {
+        commit: String,
+        /// New message; repeat for subject and body paragraphs
+        #[arg(short, long, required = true)]
+        message: Vec<String>,
+        /// Squash even if the range contains merge commits
+        #[arg(long)]
+        force: bool,
+        /// Use the current user as author instead of the oldest commit's author
+        #[arg(long)]
+        no_preserve_author: bool,
+        /// Allow rewriting commits that are already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Move a commit to a different position in history
+    Move {
+        commit: String,
+        /// Place it right after this commit
+        #[arg(long, conflicts_with_all = ["before", "to_end"])]
+        after: Option<String>,
+        /// Place it right before this commit
+        #[arg(long, conflicts_with = "to_end")]
+        before: Option<String>,
+        /// Place it at the end of the branch
+        #[arg(long)]
+        to_end: bool,
+        /// Allow rewriting commits that are already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Split a commit into several: split REV --pick ID... -m MSG [--pick ...] [--rest-message MSG]
+    Split {
+        /// Commit to split (HEAD, a SHA, HEAD~2, ...)
+        commit: String,
+        /// `--pick ID[:ranges]... -m MSG [-m BODY]` once per new commit, then optionally
+        /// `--rest-message MSG` for the remaining changes and `--allow-pushed`
+        #[arg(allow_hyphen_values = true, num_args = 1.., required = true)]
+        args: Vec<String>,
+    },
+    /// Commit hunks to another branch without checking it out
+    CommitTo {
+        /// Target branch
+        branch: String,
+        /// Commit message
+        #[arg(short, long)]
+        message: String,
+        ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HistoryCommands {
+    /// List conversations of this project, optionally only those mentioning QUERY
+    Search {
+        /// Case-insensitive text to look for in messages
+        query: Option<String>,
+        /// Search every project, not only the current worktree
+        #[arg(long)]
+        all: bool,
+        /// Maximum conversations listed
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the messages of one conversation (id or unique prefix)
+    Show {
+        id: String,
+        /// Look in every project, not only the current worktree
+        #[arg(long)]
+        all: bool,
+        /// Only the last N messages
+        #[arg(long, default_value_t = 30)]
+        last: usize,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnforceCommands {
+    /// Install pre-commit, pre-merge-commit and pre-push hooks
+    Install {
+        /// Protected branches (default: main, master and the default branch)
+        #[arg(long, value_delimiter = ',')]
+        branches: Vec<String>,
+    },
+    /// Remove the hooks installed by workmux (other hooks are left alone)
+    Uninstall,
+    /// Show which hooks are installed
+    Status {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommands {
+    /// Save the working tree (tracked, modified and untracked files)
+    Save {
+        /// Optional label, e.g. "before-agent"
+        label: Option<String>,
+    },
+    /// List snapshots of the current branch
+    List {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete old snapshots of the current branch, keeping the newest N
+    Prune {
+        /// How many of the newest snapshots to keep
+        #[arg(long, default_value_t = 20)]
+        keep: usize,
+    },
+    /// Restore the working tree to a snapshot (current state is saved first)
+    Restore {
+        /// Snapshot id from `workmux snapshot list`
+        id: String,
+        /// Also move the branch back to the commit it had at snapshot time
+        /// (refused on main/master/default branch; undone commits stay in the
+        /// `before-restore` snapshot)
+        #[arg(long)]
+        reset_branch: bool,
+    },
 }
 
 #[cfg(test)]
@@ -1947,6 +2275,12 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn list_forge_requires_pr() {
+        assert!(Cli::try_parse_from(["wm", "list", "--forge", "gitlab"]).is_err());
+        assert!(Cli::try_parse_from(["wm", "list", "--pr", "--forge", "github"]).is_ok());
     }
 
     #[test]
@@ -2292,230 +2626,4 @@ mod tests {
         assert!(output.contains("__workmux_handles"));
         assert!(output.contains("__workmux_git_branches"));
     }
-}
-
-/// Subcommands of `workmux hunk`.
-#[derive(Debug, Subcommand)]
-pub enum HunkCommand {
-    /// List hunks of the working-tree diff with stable IDs
-    List {
-        /// List staged hunks (git diff --cached)
-        #[arg(long)]
-        staged: bool,
-        /// Only hunks of this file
-        #[arg(long)]
-        file: Option<String>,
-        /// List hunks of a commit instead
-        #[arg(long, conflicts_with = "staged")]
-        commit: Option<String>,
-        /// Show every line with its hunk-relative number
-        #[arg(long)]
-        full: bool,
-        /// Show which commit introduced each line (takes precedence over --full)
-        #[arg(long)]
-        blame: bool,
-    },
-    /// Show one hunk with line numbers
-    Show {
-        id: String,
-        /// Look the hunk up in this commit
-        #[arg(long)]
-        commit: Option<String>,
-    },
-    /// Stage hunks by ID
-    Stage {
-        ids: Vec<String>,
-        /// Hunk-relative line range (e.g. 5-30), single hunk only
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Unstage hunks by ID
-    Unstage {
-        ids: Vec<String>,
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Discard working-tree changes of hunks (not recoverable)
-    Discard {
-        ids: Vec<String>,
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Commit hunks (IDs may carry ranges, e.g. abc1234:5-10)
-    Commit {
-        /// Commit message
-        #[arg(short, long)]
-        message: String,
-        ids: Vec<String>,
-    },
-    /// Reverse-apply hunks of an earlier commit onto the working tree
-    Undo {
-        ids: Vec<String>,
-        /// Commit the hunks come from (see 'hunk list --commit')
-        #[arg(long)]
-        from: String,
-        /// Hunk-relative line range (e.g. 5-30), single hunk only
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Fold the staged changes into an earlier commit
-    Amend {
-        /// Commit to amend (HEAD, a SHA, HEAD~2, ...)
-        commit: String,
-        /// Allow rewriting a commit that is already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Change the message of an earlier commit
-    Reword {
-        /// Commit to reword (HEAD, a SHA, HEAD~2, ...)
-        commit: String,
-        /// New message; repeat for subject and body paragraphs
-        #[arg(short, long, required = true)]
-        message: Vec<String>,
-        /// Allow rewriting a commit that is already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Fold existing commits (default: HEAD) into an earlier commit
-    Fold {
-        /// Commit that receives the changes
-        target: String,
-        /// Commits to fold in (default: HEAD)
-        #[arg(long, num_args = 1..)]
-        from: Vec<String>,
-        /// Allow rewriting commits that are already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Combine COMMIT through HEAD into a single commit
-    Squash {
-        commit: String,
-        /// New message; repeat for subject and body paragraphs
-        #[arg(short, long, required = true)]
-        message: Vec<String>,
-        /// Squash even if the range contains merge commits
-        #[arg(long)]
-        force: bool,
-        /// Use the current user as author instead of the oldest commit's author
-        #[arg(long)]
-        no_preserve_author: bool,
-        /// Allow rewriting commits that are already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Move a commit to a different position in history
-    Move {
-        commit: String,
-        /// Place it right after this commit
-        #[arg(long, conflicts_with_all = ["before", "to_end"])]
-        after: Option<String>,
-        /// Place it right before this commit
-        #[arg(long, conflicts_with = "to_end")]
-        before: Option<String>,
-        /// Place it at the end of the branch
-        #[arg(long)]
-        to_end: bool,
-        /// Allow rewriting commits that are already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Split a commit into several: split REV --pick ID... -m MSG [--pick ...] [--rest-message MSG]
-    Split {
-        /// Commit to split (HEAD, a SHA, HEAD~2, ...)
-        commit: String,
-        /// `--pick ID[:ranges]... -m MSG [-m BODY]` once per new commit, then optionally
-        /// `--rest-message MSG` for the remaining changes and `--allow-pushed`
-        #[arg(allow_hyphen_values = true, num_args = 1.., required = true)]
-        args: Vec<String>,
-    },
-    /// Commit hunks to another branch without checking it out
-    CommitTo {
-        /// Target branch
-        branch: String,
-        /// Commit message
-        #[arg(short, long)]
-        message: String,
-        ids: Vec<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum HistoryCommands {
-    /// List conversations of this project, optionally only those mentioning QUERY
-    Search {
-        /// Case-insensitive text to look for in messages
-        query: Option<String>,
-        /// Search every project, not only the current worktree
-        #[arg(long)]
-        all: bool,
-        /// Maximum conversations listed
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print the messages of one conversation (id or unique prefix)
-    Show {
-        id: String,
-        /// Look in every project, not only the current worktree
-        #[arg(long)]
-        all: bool,
-        /// Only the last N messages
-        #[arg(long, default_value_t = 30)]
-        last: usize,
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum EnforceCommands {
-    /// Install pre-commit, pre-merge-commit and pre-push hooks
-    Install {
-        /// Protected branches (default: main, master and the default branch)
-        #[arg(long, value_delimiter = ',')]
-        branches: Vec<String>,
-    },
-    /// Remove the hooks installed by workmux (other hooks are left alone)
-    Uninstall,
-    /// Show which hooks are installed
-    Status {
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SnapshotCommands {
-    /// Save the working tree (tracked, modified and untracked files)
-    Save {
-        /// Optional label, e.g. "before-agent"
-        label: Option<String>,
-    },
-    /// List snapshots of the current branch
-    List {
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Delete old snapshots of the current branch, keeping the newest N
-    Prune {
-        /// How many of the newest snapshots to keep
-        #[arg(long, default_value_t = 20)]
-        keep: usize,
-    },
-    /// Restore the working tree to a snapshot (current state is saved first)
-    Restore {
-        /// Snapshot id from `workmux snapshot list`
-        id: String,
-        /// Also move the branch back to the commit it had at snapshot time
-        /// (refused on main/master/default branch; undone commits stay in the
-        /// `before-restore` snapshot)
-        #[arg(long)]
-        reset_branch: bool,
-    },
 }

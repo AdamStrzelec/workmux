@@ -60,7 +60,7 @@ pub fn check_and_notify(config: &UsageConfig, snap: &Snapshot) {
 
 fn send(alert: &Alert) {
     let message = alert.message();
-    crate::workflow::merge::show_notification(&message);
+    crate::notifications::show_notification("workmux", &message);
     tmux_message(&message);
 }
 

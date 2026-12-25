@@ -78,6 +78,22 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// Expand a `worktree_dir` template of the repository at `main`. `{project}`
+/// uses the configured project name, which differs from the directory name in
+/// bare repositories.
+pub fn expand_template(template: &str, main: &Path, home: Option<&Path>) -> Result<PathBuf> {
+    let project_name = if template.contains(crate::util::PROJECT_PLACEHOLDER) {
+        crate::git::config_project_name_in(Some(main)).unwrap_or_else(|_| {
+            main.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    } else {
+        String::new()
+    };
+    crate::util::expand_worktree_dir_with_home(template, main, &project_name, home)
+}
+
 /// Resolve the effective worktree directory. `worktrees` is only consulted
 /// when nothing is configured.
 pub fn resolve_worktree_dir(
@@ -89,13 +105,13 @@ pub fn resolve_worktree_dir(
 ) -> Result<EffectiveWorktreeDir> {
     if let Some(t) = non_empty(project) {
         return Ok(EffectiveWorktreeDir {
-            dir: crate::util::expand_worktree_dir_with_home(t, main, home)?,
+            dir: expand_template(t, main, home)?,
             source: WorktreeDirSource::Project,
         });
     }
     if let Some(t) = non_empty(global) {
         return Ok(EffectiveWorktreeDir {
-            dir: crate::util::expand_worktree_dir_with_home(t, main, home)?,
+            dir: expand_template(t, main, home)?,
             source: WorktreeDirSource::Global,
         });
     }

@@ -39,7 +39,7 @@ doing.
 **Notes:**
 
 - **Copilot CLI**: 💬 waiting state requires Copilot CLI 1.0.18 or later
-- **Pi**: No 💬 waiting state
+- **Pi**: 💬 waiting state for extension dialogs requires Pi's `ui_prompt_start` and `ui_prompt_end` events (available in Pi 1.10.0)
 - **Codex**: Registration occurs when the first turn begins because its session hook is turn-bound
 - **Antigravity CLI (`agy`)**: No 💬 waiting state; registration occurs when agent execution begins
 - **Kiro**: Hooks support is messy: requires a custom agent since the default can't be edited
@@ -59,6 +59,12 @@ workmux setup
 ```
 
 This detects Claude Code, Codex, Copilot CLI, Gemini CLI, Grok, Antigravity CLI, OpenCode, Pi, and Oh My Pi by checking for their executable or configuration directories, then offers to install the appropriate hooks. Agent-specific configuration directory overrides are respected. Workmux also offers updates when an installed integration differs from its bundled version.
+
+To run setup from a script or a configuration manager without a terminal, add `--yes` (`-y`). It installs and updates everything without prompting, including replacing locally edited bundled skills, and exits non-zero if any installation fails. It combines with `--hooks` and `--skills`:
+
+```bash
+workmux setup --yes
+```
 
 Workmux automatically modifies your tmux `window-status-format` to display the status icons. This happens once per session and only affects the current tmux session (not your global config).
 
@@ -89,18 +95,21 @@ Restart pi for the extension to take effect.
 
 With a [pi-suba](https://github.com/raine/pi-suba) release that publishes activity
 snapshots, the parent stays working while either the parent or any delegated child
-is active. Waiting children do not count as active. When both the parent and all
-children are inactive, workmux reports done. Resuming a child marks the parent
-working again, even without a new parent turn.
+is active. An open extension dialog in the parent takes precedence and shows 💬.
+Waiting children do not count as active. When both the parent and all
+children are inactive, workmux reports done for a completed parent turn or clears
+the status for an aborted parent turn. Resuming a child marks the parent working
+again, even without a new parent turn.
 
 The extensions communicate through `pi.events`: pi-suba publishes
 `suba:activity` with `{ activeCount: number }`, and workmux requests an initial
 snapshot with `suba:activity:request`. Workmux does not read child session files or
 poll child processes.
 
-Without an activity publisher, Pi status behavior is unchanged, including keeping
-aborted turns working for continuation. With a publisher, a settled aborted parent
-is inactive, but active children still keep it working.
+Aborted turns clear the working indicator without showing a completion checkmark
+once Pi has settled and no tracked children remain active. Without an activity
+publisher, only the parent determines status. A new parent turn reports working
+again.
 
 ## Oh My Pi setup
 
@@ -277,6 +286,41 @@ status_format: false
 set -g window-status-format '#I:#W#{?@workmux_status, #{@workmux_status},}#{?window_flags,#{window_flags}, }'
 set -g window-status-current-format '#I:#W#{?@workmux_status, #{@workmux_status},}#{?window_flags,#{window_flags}, }'
 ```
+
+## Desktop notifications
+
+workmux can show a native desktop notification when an agent needs input or
+finishes its turn. Notifications are off by default; enable them in your global
+config:
+
+```yaml
+# ~/.config/workmux/config.yaml
+notifications:
+  desktop: [waiting, done]
+```
+
+The notification's title is the agent's tmux session and its text names the
+window, for example `myproject` with `wm-parser needs input`. The dashboard and
+sidebar don't need to be running.
+
+A notification fires when the agent's status changes to the listed state and
+stays there for `delay_seconds` (default `1`). Agents often pass through a state
+briefly: a permission prompt you answer right away, or a turn that ends and
+immediately resumes. Those don't notify. Repeated reports of the same status
+don't notify again or restart the delay. Set `delay_seconds: 0` to notify
+immediately.
+
+The first `done` workmux sees from an agent doesn't notify, since it can't tell
+whether the agent just finished. The first `waiting` does.
+
+Limits:
+
+- Notifications are shown on the machine running the agent's status hook. Agents
+  on a [remote](/guide/remote/) don't notify, and over plain SSH the
+  notification appears on the SSH server.
+- Notifications fire even when you are looking at the agent's window.
+- macOS shows them under Terminal, so Terminal needs notification permission
+  in System Settings. Linux needs a running notification server.
 
 ## Interrupted agent detection
 

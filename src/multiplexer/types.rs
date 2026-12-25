@@ -59,6 +59,11 @@ pub enum ResumeMode {
     Continue,
     /// Resume a specific forked session by UUID
     ForkSession(String),
+    /// Resume the recorded conversation `id` of `agent` in the first pane
+    /// running that agent. Other agent panes, and that pane when the agent
+    /// cannot resume by ID or no longer has the conversation for the launch
+    /// directory, resume as with `Continue`.
+    Session { agent: String, id: String },
 }
 
 /// Agent status representing the current state of an agent.
@@ -235,8 +240,11 @@ pub struct CreateWindowParams<'a> {
     pub name: &'a str,
     /// Working directory for the window
     pub cwd: &'a std::path::Path,
-    /// Optional window ID to insert after (for ordering)
+    /// Optional tmux window target (ID or `session:index`) to insert after
     pub after_window: Option<&'a str>,
+    /// Whether the new window will be focused. `false` asks backends that can
+    /// to create it without stealing focus (currently only Zellij).
+    pub focus: bool,
 }
 
 /// Parameters for creating a new session
@@ -304,6 +312,8 @@ pub enum BackendType {
     Kitty,
     /// Zellij backend
     Zellij,
+    /// Rex backend
+    Rex,
 }
 
 impl std::fmt::Display for BackendType {
@@ -313,7 +323,28 @@ impl std::fmt::Display for BackendType {
             BackendType::WezTerm => write!(f, "wezterm"),
             BackendType::Kitty => write!(f, "kitty"),
             BackendType::Zellij => write!(f, "zellij"),
+            BackendType::Rex => write!(f, "rex"),
         }
+    }
+}
+
+impl BackendType {
+    /// Every backend, in the order they are listed to users.
+    pub const ALL: [BackendType; 5] = [
+        BackendType::Tmux,
+        BackendType::WezTerm,
+        BackendType::Kitty,
+        BackendType::Zellij,
+        BackendType::Rex,
+    ];
+
+    /// The accepted `WORKMUX_BACKEND` values, as "tmux|wezterm|...".
+    pub fn expected_names() -> String {
+        Self::ALL
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("|")
     }
 }
 
@@ -321,13 +352,11 @@ impl std::str::FromStr for BackendType {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "tmux" => Ok(BackendType::Tmux),
-            "wezterm" => Ok(BackendType::WezTerm),
-            "kitty" => Ok(BackendType::Kitty),
-            "zellij" => Ok(BackendType::Zellij),
-            other => Err(format!("unknown backend: {}", other)),
-        }
+        let wanted = s.to_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.to_string() == wanted)
+            .ok_or_else(|| format!("unknown backend: {}", wanted))
     }
 }
 

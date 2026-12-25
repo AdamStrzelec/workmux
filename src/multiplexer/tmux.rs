@@ -20,7 +20,7 @@ use super::{Multiplexer, PaneHandshake, util};
 ///
 /// This struct wraps all tmux-specific operations and implements the Multiplexer
 /// trait to provide a unified interface with other backends.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TmuxBackend {
     socket_path: Option<String>,
     /// Client that issued the action in progress.
@@ -29,7 +29,7 @@ pub struct TmuxBackend {
     /// the moment it runs. When an action takes a while (hooks, deferred
     /// scripts) the user may have moved to another terminal window by then,
     /// and that window's client would be switched instead.
-    pinned_client: std::sync::Mutex<Option<String>>,
+    pinned_client: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Name of the most recently active client in `list-clients` output of
@@ -505,7 +505,8 @@ impl TmuxBackend {
         }
     }
 
-    fn tmux_command(&self) -> Cmd<'_> {
+    /// A tmux command addressed to this server.
+    pub(crate) fn tmux_command(&self) -> Cmd<'_> {
         match self.socket_path.as_deref() {
             Some(socket_path) => Cmd::new("tmux").args(&["-S", socket_path]),
             None => Cmd::new("tmux"),
@@ -906,6 +907,10 @@ impl Multiplexer for TmuxBackend {
         "tmux"
     }
 
+    fn supports_session_mode(&self) -> bool {
+        true
+    }
+
     // === Server/Session ===
 
     fn is_running(&self) -> Result<bool> {
@@ -1303,6 +1308,12 @@ impl Multiplexer for TmuxBackend {
             return Err(anyhow!(
                 "tmux returned an empty session identifier for window {window_id}"
             ));
+        }
+
+        if let WindowPlacement::AfterIndex(index) = placement {
+            // An index target with `new-window -a` inserts after that window,
+            // or creates the window at that index when it is free.
+            return Ok(Some(format!("{session_id}:{index}")));
         }
 
         let ids = self.tmux_query(&["list-windows", "-t", &session_id, "-F", "#{window_id}"])?;

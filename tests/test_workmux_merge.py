@@ -840,7 +840,8 @@ def test_merge_succeeds_when_target_branch_checked_out_in_another_worktree(
 
     # Create feature worktree using workmux, based on main
     run_workmux_add(env, workmux_exe_path, repo_path, feature_branch, base="main")
-    feature_worktree_path = get_worktree_path(repo_path, feature_branch)
+    # worktree_dir is unset, so it joins the directory main-worktree lives in
+    feature_worktree_path = main_worktree_path.parent / feature_branch
 
     # Create a commit on the feature branch
     feature_commit_msg = "feat: issue 29 test commit"

@@ -321,6 +321,8 @@ pub enum AgentColumn {
     PrIssues,
     /// Multiplexer window index, as shown in the tmux status bar.
     Window,
+    /// Multiplexer window name.
+    WindowName,
     /// Agent status (icons).
     Status,
     /// Time elapsed in the current status.
@@ -933,9 +935,88 @@ pub fn one_pane_per_window(plans: &[WindowConfig]) -> Vec<WindowConfig> {
     out
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+/// Read only the host logging preference before tracing or project discovery.
+/// A broken global config must still allow help and config edit to run.
+pub(crate) fn global_log_level() -> Option<LogLevel> {
+    #[derive(Deserialize)]
+    struct Logging {
+        log_level: Option<LogLevel>,
+    }
+
+    let path = global_config_path()?;
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    serde_yaml::from_slice::<Logging>(&bytes).ok()?.log_level
+}
+
+/// The `projects` key. A mapping selects a personal config per main checkout;
+/// a list only names repositories for the dashboard project picker. The picker
+/// also lists the checkouts of a mapping.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(from = "ProjectsSetting")]
+pub(crate) struct ProjectsConfig {
+    personal: BTreeMap<String, String>,
+    listed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "projects must be a list of paths or a mapping of checkout paths to config files"
+)]
+enum ProjectsSetting {
+    Listed(Vec<String>),
+    Personal(BTreeMap<String, String>),
+}
+
+impl From<ProjectsSetting> for ProjectsConfig {
+    fn from(setting: ProjectsSetting) -> Self {
+        match setting {
+            ProjectsSetting::Listed(listed) => Self {
+                listed,
+                ..Self::default()
+            },
+            ProjectsSetting::Personal(personal) => Self {
+                personal,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// Reads as the personal config mapping.
+impl std::ops::Deref for ProjectsConfig {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.personal
+    }
+}
+
 /// Configuration for the workmux tool, read from .workmux.yaml
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct Config {
+    /// Only the global file can select personal configs. Never export local paths.
+    #[serde(default, skip_serializing)]
+    pub(crate) projects: ProjectsConfig,
+
+    /// Host logging is global and never travels with workspace config.
+    #[serde(default, skip_serializing)]
+    pub(crate) log_level: Option<LogLevel>,
+
     /// The primary branch to merge into (optional, auto-detected if not set)
     #[serde(default)]
     pub main_branch: Option<String>,
@@ -952,7 +1033,7 @@ pub struct Config {
     pub worktree_dir: Option<String>,
 
     /// Prefix for tmux window names (optional, defaults to "wm-")
-    /// Supports a `{project}` placeholder for the main worktree's directory name.
+    /// Supports a `{project}` placeholder for the repository's configuration name.
     #[serde(default)]
     pub window_prefix: Option<String>,
 
@@ -1094,11 +1175,6 @@ pub struct Config {
     #[serde(default)]
     pub default_session: Option<String>,
 
-    /// Extra repositories always listed in the dashboard project picker,
-    /// even without running agents. Supports `~`.
-    #[serde(default)]
-    pub projects: Option<Vec<String>>,
-
     /// Claude launch settings (model, permission preset, tool lists, resume).
     /// Applied only when the agent is claude.
     #[serde(default)]
@@ -1148,6 +1224,33 @@ pub struct Config {
     /// Where new agents run: `local` (default) or a remote name.
     #[serde(default)]
     pub placement: Option<String>,
+
+    /// Desktop notifications for agent status changes. Global-only.
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
+}
+
+/// Desktop notifications for agent status changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationsConfig {
+    /// Agent events that show a desktop notification. Empty or unset sends
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop: Vec<crate::notifications::DesktopEvent>,
+
+    /// Seconds an agent must stay in a notified state before the
+    /// notification is shown. 0 shows it immediately. Default: 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_seconds: Option<u64>,
+}
+
+impl NotificationsConfig {
+    /// Longest accepted delay; larger values are clamped.
+    pub const MAX_DELAY_SECONDS: u64 = 3600;
+
+    pub fn delay(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.delay_seconds.unwrap_or(1).min(Self::MAX_DELAY_SECONDS))
+    }
 }
 
 /// A named agent environment value.
@@ -1579,13 +1682,49 @@ impl<'de> serde::Deserialize<'de> for ThemeConfig {
 
 /// Placement for new tmux windows in window mode.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(try_from = "String", into = "String")]
 pub enum WindowPlacement {
     /// Place the new window immediately after the calling window.
     #[default]
     AfterCurrent,
     /// Place the new window after the rightmost window in the current session.
     Rightmost,
+    /// Place the new window immediately after window index N in the current
+    /// session (`after:N`). Later windows shift right; if no window N exists,
+    /// tmux creates the new window at index N.
+    AfterIndex(u32),
+}
+
+impl TryFrom<String> for WindowPlacement {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "after_current" => Ok(Self::AfterCurrent),
+            "rightmost" => Ok(Self::Rightmost),
+            other => other
+                .strip_prefix("after:")
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse().ok())
+                .map(Self::AfterIndex)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid window_placement '{other}': expected after_current, \
+                         rightmost, or after:<window index> (e.g. after:4)"
+                    )
+                }),
+        }
+    }
+}
+
+impl From<WindowPlacement> for String {
+    fn from(placement: WindowPlacement) -> Self {
+        match placement {
+            WindowPlacement::AfterCurrent => "after_current".into(),
+            WindowPlacement::Rightmost => "rightmost".into(),
+            WindowPlacement::AfterIndex(index) => format!("after:{index}"),
+        }
+    }
 }
 
 /// An SSH-reachable host that can run agents, defined under `remotes:` in the
@@ -2636,24 +2775,99 @@ pub(crate) struct ProjectConfigDiscovery {
     repository: Option<git::RepositoryIdentity>,
     main_root: Option<PathBuf>,
     repository_stamps: Vec<(u64, u64)>,
-    config_stamp: Option<(u64, u64, u64, i64, i64, i64, i64)>,
+    config_stamp: Option<ConfigStamp>,
+    personal: Option<(PathBuf, Option<ConfigStamp>)>,
+}
+
+type ConfigStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn config_stamp(path: &Path) -> std::io::Result<ConfigStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
 }
 
 impl ProjectConfigDiscovery {
+    pub(crate) fn personal_file(&self) -> Option<&Path> {
+        self.personal.as_ref().map(|(path, _)| path.as_path())
+    }
+
+    fn personal_path(
+        &self,
+        projects: &BTreeMap<String, String>,
+        global_dir: &Path,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(repo) = &self.repository else {
+            return Ok(None);
+        };
+        if projects.is_empty() {
+            return Ok(None);
+        }
+        // A linked checkout with its own config did not need the main root
+        // during the search for .workmux.yaml.
+        let main = if repo.admin_dir == repo.common_dir {
+            repo.worktree.clone()
+        } else if let Some(root) = &self.main_root {
+            root.clone()
+        } else {
+            git::get_main_worktree_root_in(Some(&repo.worktree))?.canonicalize()?
+        };
+        let mut matched = None;
+        for (key, value) in projects {
+            let root = crate::util::expand_tilde(key);
+            anyhow::ensure!(
+                root.is_absolute(),
+                "projects key must be an absolute path or start with ~/: {key}"
+            );
+            // Entries for checkouts on other machines may not exist here.
+            if root.canonicalize().ok().as_ref() == Some(&main) {
+                anyhow::ensure!(
+                    matched.is_none(),
+                    "Multiple projects entries match {}",
+                    main.display()
+                );
+                matched = Some(global_dir.join(crate::util::expand_tilde(value)));
+            }
+        }
+        Ok(matched)
+    }
+
     fn with_location(mut self, location: ConfigLocation) -> anyhow::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(&location.config_path)?;
-        self.config_stamp = Some((
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ));
+        self.config_stamp = Some(config_stamp(&location.config_path)?);
         self.location = Some(location);
         Ok(self)
+    }
+}
+
+/// Share one global read across a sidebar cache sweep, including no reads
+/// when all entries are fresh. Track the mapped file even with a repo config.
+pub(crate) fn project_config_observer()
+-> impl FnMut(&Path) -> anyhow::Result<ProjectConfigDiscovery> {
+    let global = std::cell::LazyCell::new(|| {
+        Config::load_global().map(|(config, dir)| (config.projects, dir))
+    });
+    move |path| {
+        let mut discovery = discover_project_config(path)?;
+        let (projects, dir) = global
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        if let Some(path) = discovery.personal_path(projects, dir)? {
+            let stamp = match config_stamp(&path) {
+                Ok(stamp) => Some(stamp),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            discovery.personal = Some((path, stamp));
+        }
+        Ok(discovery)
     }
 }
 
@@ -2666,6 +2880,7 @@ pub(crate) fn discover_project_config(start_dir: &Path) -> anyhow::Result<Projec
         main_root: None,
         repository_stamps: Vec::new(),
         config_stamp: None,
+        personal: None,
     };
     let Some(repo_root) = git::worktree_root_if_present(start_dir)? else {
         return Ok(discovery);
@@ -3014,7 +3229,7 @@ impl Config {
         }
 
         debug!(start_dir = %start_dir.display(), "config:loading with location from");
-        let global_config = Self::load_global()?.unwrap_or_default();
+        let (mut global_config, global_dir) = Self::load_global()?;
 
         let (project_config, location) = if let Some(path) = config_override {
             let meta = std::fs::metadata(path)
@@ -3044,7 +3259,18 @@ impl Config {
             };
             (config, Some(location))
         } else {
-            let location = find_project_config(start_dir)?;
+            let location = if global_config.projects.is_empty() {
+                find_project_config(start_dir)?
+            } else {
+                let discovery = discover_project_config(start_dir)?;
+                if let Some(path) = discovery.personal_path(&global_config.projects, &global_dir)? {
+                    let personal = Self::load_required(&path).with_context(|| {
+                        format!("Failed to load personal config {}", path.display())
+                    })?;
+                    global_config = global_config.merge(personal);
+                }
+                discovery.location
+            };
             let project_config = if let Some(ref loc) = location {
                 Self::load_from_path(&loc.config_path)?.unwrap_or_default()
             } else {
@@ -3073,14 +3299,14 @@ impl Config {
             &defaults_root,
         )?;
 
-        // Expand `{project}` against the main worktree so every worktree of a
+        // Resolve `{project}` consistently so every worktree of a
         // repository resolves the same prefix, whatever directory it runs from.
         // Outside a repository there is no project, so the template stands.
         if let Some(prefix) = config.window_prefix.as_deref()
             && prefix.contains(PROJECT_PLACEHOLDER)
-            && let Ok(main_root) = git::get_main_worktree_root_in(Some(start_dir))
+            && let Ok(project_name) = git::config_project_name_in(Some(start_dir))
         {
-            config.window_prefix = Some(expand_project_placeholder(prefix, &main_root)?);
+            config.window_prefix = Some(expand_project_placeholder(prefix, &project_name));
         }
 
         debug!(
@@ -3187,22 +3413,27 @@ impl Config {
     ///
     /// Uses `global_config_path()` which resolves via XDG_CONFIG_HOME with
     /// legacy fallback.
-    fn load_global() -> anyhow::Result<Option<Self>> {
-        if let Some(path) = global_config_path()
-            && path.exists()
-        {
-            return Self::load_from_path(&path);
+    fn load_global() -> anyhow::Result<(Self, PathBuf)> {
+        let Some(mut path) = global_config_path() else {
+            return Ok(Default::default());
+        };
+        let config = Self::load_from_path(&path)?.unwrap_or_default();
+        path.pop();
+        Ok((config, path))
+    }
+
+    fn load_required(path: &Path) -> anyhow::Result<Self> {
+        if !fs::metadata(path)?.is_file() {
+            anyhow::bail!("Config must be a regular file: {}", path.display());
         }
-        Ok(None)
+        Self::load_from_path(path)?.context("Config file disappeared")
     }
 
     /// `usage` section of the global config. Invalid config logs and yields
     /// the default, so a typo never breaks the status bar.
     pub fn global_usage_config() -> crate::usage::alert::UsageConfig {
         let usage = Self::load_global()
-            .ok()
-            .flatten()
-            .map(|c| c.usage)
+            .map(|(c, _)| c.usage)
             .unwrap_or_default();
         match usage.validate() {
             Ok(()) => usage,
@@ -3215,18 +3446,14 @@ impl Config {
 
     /// `team` section of the global config; defaults when absent or invalid.
     pub fn global_team_config() -> crate::team::TeamConfig {
-        Self::load_global()
-            .ok()
-            .flatten()
-            .map(|c| c.team)
-            .unwrap_or_default()
+        Self::load_global().map(|(c, _)| c.team).unwrap_or_default()
     }
 
     /// Safety profile from the global config; `trusted` when absent or invalid.
     pub fn global_safety_profile() -> (crate::profile::Profile, Option<String>) {
         crate::profile::resolve(
             Self::load_global()
-                .map(|c| c.map(|c| c.safety_profile))
+                .map(|(c, _)| Some(c.safety_profile))
                 .map_err(|e| format!("{e:#}")),
         )
     }
@@ -3234,24 +3461,20 @@ impl Config {
     /// `consult` section of the global config; defaults when absent or invalid.
     pub fn global_consult_config() -> crate::consult::ConsultConfig {
         Self::load_global()
-            .ok()
-            .flatten()
-            .map(|c| c.consult)
+            .map(|(c, _)| c.consult)
             .unwrap_or_default()
     }
 
     /// `guard` section of the global config; defaults when absent or invalid.
     pub fn global_guard_config() -> crate::guard::GuardConfig {
         Self::load_global()
-            .ok()
-            .flatten()
-            .map(|c| c.guard)
+            .map(|(c, _)| c.guard)
             .unwrap_or_default()
     }
 
     /// `worktree_dir` from the global config file, if set.
     pub fn global_worktree_dir() -> Option<String> {
-        Self::load_global().ok().flatten()?.worktree_dir
+        Self::load_global().ok()?.0.worktree_dir
     }
 
     /// Merge a project config into a global config.
@@ -3403,8 +3626,14 @@ impl Config {
         // Special case: default_session (project wins if explicitly set)
         merged.default_session = project.default_session.or(self.default_session);
 
-        // Special case: projects (project wins if explicitly set)
-        merged.projects = project.projects.or(self.projects);
+        // The personal config mapping is spent once configs are merged; only the
+        // picker list lives on (project wins if explicitly set).
+        merged.projects.listed = if project.projects.listed.is_empty() {
+            let ProjectsConfig { personal, listed } = self.projects;
+            listed.into_iter().chain(personal.into_keys()).collect()
+        } else {
+            project.projects.listed
+        };
 
         // Special case: claude settings and run tools (project wins if set)
         merged.claude = project.claude.or(self.claude);
@@ -3687,6 +3916,20 @@ impl Config {
         }
         merged.remotes = self.remotes;
 
+        // Notifications are global-only: they describe the user's desktop,
+        // not a project.
+        if project.notifications != NotificationsConfig::default() {
+            tracing::warn!(
+                "notifications in project config (.workmux.yaml) is ignored -- \
+                move it to your global config (~/.config/workmux/config.yaml)"
+            );
+        }
+        merged.notifications = self.notifications;
+        if project.log_level.is_some() {
+            tracing::warn!("log_level in project config is ignored; set it in global config");
+        }
+        merged.log_level = self.log_level;
+
         merged
     }
 
@@ -3742,8 +3985,9 @@ impl Config {
     /// Configured extra project roots for the dashboard picker, tilde-expanded.
     pub fn extra_projects(&self) -> Vec<PathBuf> {
         self.projects
+            .listed
             .iter()
-            .flatten()
+            .chain(self.projects.personal.keys())
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .map(crate::util::expand_tilde)
@@ -3948,8 +4192,11 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 
 # Directory where worktrees are created.
 # Can be relative to repo root or absolute. Supports `~` for home directory
-# and `{project}` for the main worktree's directory name, so a global config
-# can namespace each repo, e.g. `~/.workmux/{project}`.
+# and `{project}` for the project name, e.g. `~/.workmux/{project}`.
+# Regular checkouts use the main directory name. Bare repositories use the
+# parent name for dot-prefixed directories, otherwise strip one trailing `.git`.
+# Relative paths use Git's main worktree anchor: the bare directory itself,
+# except a bare `.git` directory uses its parent. Naming does not change this base.
 # Default: Sibling directory '<project>__worktrees'.
 # worktree_dir: .worktrees
 
@@ -3960,8 +4207,8 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 # Prefix added to worktree directories and tmux window names.
 # worktree_prefix: ""
 
-# Prefix for tmux window and session names. Supports `{project}` for the main
-# worktree's directory name, e.g. `{project} ` to scope session names by repo.
+# Prefix for tmux window and session names. Supports the same `{project}` name
+# as worktree_dir, e.g. `{project} ` to scope session names by repo.
 # Default: "wm-"
 # window_prefix: "wm-"
 
@@ -3980,7 +4227,7 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 # default_session: main
 
 # Placement for new tmux windows in window mode.
-# Options: after_current (default), rightmost
+# Options: after_current (default), rightmost, after:<N> (after window index N)
 # window_placement: rightmost
 
 # Custom tmux pane layout (mutually exclusive with 'windows').
@@ -4021,6 +4268,15 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   working: "🤖"
 #   waiting: "💬"
 #   done: "✅"
+
+# Host logging (global only): off, error, warn, info, debug, trace.
+# log_level: info
+
+# Desktop notifications when an agent needs input or finishes (global only).
+# The agent must stay in the state for delay_seconds first. Default delay: 1
+# notifications:
+#   desktop: [waiting, done]
+#   delay_seconds: 1
 
 #-------------------------------------------------------------------------------
 # Agent & AI
@@ -4125,6 +4381,7 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 # Preview size (10-90): larger = more preview, less table. Use +/- keys to adjust.
 # Columns of the agents table, in display order. Omit a column to hide it:
 # number, project, worktree, git, pr, status, time, title.
+# Append window_name to also show the multiplexer window name.
 # Worktree columns: number, project, worktree, git, pr, mux, age, agent.
 # Default sort mode for the agent list: priority (default), project, recency, natural.
 # Used only when no sort preference has been persisted in the dashboard.
@@ -4264,7 +4521,9 @@ pub fn resolve_executable_path(executable: &str) -> Option<String> {
             return Some(current_dir.join(exec_path).to_string_lossy().into_owned());
         }
     } else {
-        if let Some(tmux_path) = tmux_global_path() {
+        // Unit tests resolve through the process PATH only: querying tmux spawns a
+        // process per lookup and would make results depend on the host's server.
+        if let Some(tmux_path) = (!cfg!(test)).then(tmux_global_path).flatten() {
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Ok(found) = which_in(executable, Some(tmux_path.as_str()), &cwd) {
                 return Some(found.to_string_lossy().into_owned());
@@ -4443,6 +4702,34 @@ mod tests {
         assert!(projects[0].ends_with("repo-a"));
         assert!(!projects[0].starts_with("~"));
         assert_eq!(projects[1], std::path::PathBuf::from("/abs/repo-b"));
+        assert!(config.projects.is_empty());
+    }
+
+    #[test]
+    fn projects_mapping_selects_configs_and_feeds_the_picker() {
+        let config: Config =
+            serde_yaml::from_str("projects:\n  /abs/repo-a: projects/a.yaml\n").unwrap();
+        assert_eq!(config.projects["/abs/repo-a"], "projects/a.yaml");
+        assert_eq!(
+            config.extra_projects(),
+            [std::path::PathBuf::from("/abs/repo-a")]
+        );
+        let merged = config.merge(Config::default());
+        assert!(merged.projects.is_empty());
+        assert_eq!(merged.extra_projects().len(), 1);
+        let error = serde_yaml::from_str::<Config>("projects: 3").unwrap_err();
+        assert!(error.to_string().contains("list of paths or a mapping"));
+    }
+
+    #[test]
+    fn log_level_accepts_only_global_levels() {
+        for level in ["off", "error", "warn", "info", "debug", "trace"] {
+            let global: Config = serde_yaml::from_str(&format!("log_level: {level}")).unwrap();
+            let project: Config = serde_yaml::from_str("log_level: debug").unwrap();
+            let expected = global.log_level.unwrap();
+            assert_eq!(global.merge(project).log_level, Some(expected));
+        }
+        assert!(serde_yaml::from_str::<Config>("log_level: workmux=debug").is_err());
     }
 
     #[test]
@@ -5290,6 +5577,55 @@ mod tests {
 
         let rightmost: Config = serde_yaml::from_str("window_placement: rightmost").unwrap();
         assert_eq!(rightmost.window_placement(), WindowPlacement::Rightmost);
+
+        let after_index: Config = serde_yaml::from_str("window_placement: after:4").unwrap();
+        assert_eq!(
+            after_index.window_placement(),
+            WindowPlacement::AfterIndex(4)
+        );
+
+        let after_zero: Config = serde_yaml::from_str("window_placement: after:0").unwrap();
+        assert_eq!(
+            after_zero.window_placement(),
+            WindowPlacement::AfterIndex(0)
+        );
+    }
+
+    #[test]
+    fn window_placement_rejects_invalid_values() {
+        for value in [
+            "after:",
+            "after:-1",
+            "after:+4",
+            "after: 4",
+            "after:4x",
+            "after:abc",
+            "after:99999999999",
+            "after",
+            "left",
+        ] {
+            let yaml = format!("window_placement: \"{value}\"");
+            let err = serde_yaml::from_str::<Config>(&yaml)
+                .expect_err(&format!("{value} should be rejected"))
+                .to_string();
+            assert!(
+                err.contains("after:<window index>"),
+                "unexpected error for {value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_placement_serializes_round_trip() {
+        for placement in [
+            WindowPlacement::AfterCurrent,
+            WindowPlacement::Rightmost,
+            WindowPlacement::AfterIndex(4),
+        ] {
+            let yaml = serde_yaml::to_string(&placement).unwrap();
+            let parsed: WindowPlacement = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(parsed, placement);
+        }
     }
 
     #[test]
@@ -5629,6 +5965,40 @@ sidebar:
     }
 
     #[test]
+    fn notifications_are_global_only() {
+        use crate::notifications::DesktopEvent;
+        let global: Config =
+            serde_yaml::from_str("notifications:\n  desktop: [waiting]\n  delay_seconds: 0\n")
+                .unwrap();
+        let project: Config = serde_yaml::from_str(
+            "notifications:\n  desktop: [waiting, done]\n  delay_seconds: 5\n",
+        )
+        .unwrap();
+        let merged = global.merge(project);
+        assert_eq!(merged.notifications.desktop, vec![DesktopEvent::Waiting]);
+        assert_eq!(merged.notifications.delay(), std::time::Duration::ZERO);
+
+        let project_only: Config =
+            serde_yaml::from_str("notifications:\n  desktop: [done]\n").unwrap();
+        let merged = Config::default().merge(project_only);
+        assert!(merged.notifications.desktop.is_empty());
+    }
+
+    #[test]
+    fn notification_delay_defaults_to_one_second_and_is_bounded() {
+        let config = super::NotificationsConfig::default();
+        assert!(config.desktop.is_empty());
+        assert_eq!(config.delay(), std::time::Duration::from_secs(1));
+        let config: Config =
+            serde_yaml::from_str("notifications:\n  delay_seconds: 99999\n").unwrap();
+        assert_eq!(
+            config.notifications.delay(),
+            std::time::Duration::from_secs(super::NotificationsConfig::MAX_DELAY_SECONDS)
+        );
+        assert!(serde_yaml::from_str::<Config>("notifications:\n  desktop: [working]\n").is_err());
+    }
+
+    #[test]
     fn sidebar_git_status_defaults_true_and_ignores_project_override() {
         let default_config = Config::default();
         assert!(default_config.sidebar.git_status());
@@ -5823,6 +6193,132 @@ agents:
 
     use super::find_project_config;
     use std::fs;
+
+    #[test]
+    fn personal_project_layers_follow_main_checkout() {
+        const TEST: &str = "config::tests::personal_project_layers_follow_main_checkout";
+        if !test_support::is_isolated_child(TEST) {
+            let home = TempDir::new().unwrap();
+            test_support::run_isolated_test(
+                TEST,
+                home.path(),
+                &[
+                    ("HOME", home.path()),
+                    ("XDG_CONFIG_HOME", &home.path().join("xdg")),
+                ],
+            );
+            return;
+        }
+        let home = std::env::current_dir().unwrap();
+        let repo = home.join("app");
+        let linked = home.join("feature");
+        let other = home.join("other/app");
+        for root in [&repo, &other] {
+            fs::create_dir_all(root).unwrap();
+            test_support::init_repo(root);
+        }
+        test_support::run_git(
+            &repo,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+        std::os::unix::fs::symlink(&repo, home.join("alias")).unwrap();
+        let global = home.join("xdg/workmux/config.yml");
+        let personal = home.join("xdg/workmux/projects/app.yaml");
+        fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        fs::write(
+            &global,
+            r#"
+projects:
+  ~/alias: projects/app.yaml
+  ~/missing: missing.yaml
+agent: global
+post_create: [global]
+panes: [{command: global}]
+"#,
+        )
+        .unwrap();
+        let load = |path: &std::path::Path| Config::load_with_location_from(path, None);
+        assert_eq!(load(&other).unwrap().0.agent.as_deref(), Some("global"));
+        assert!(
+            load(&repo)
+                .unwrap_err()
+                .to_string()
+                .contains("projects/app.yaml")
+        );
+        fs::write(&personal, "agent: [").unwrap();
+        assert!(format!("{:#}", load(&linked).unwrap_err()).contains("Failed to parse"));
+        fs::write(
+            &personal,
+            r#"
+agent: codex
+post_create: ["<global>", personal]
+windows: [{name: editor}]
+agents: {codex: untrusted}
+projects: {"~/app": missing.yaml}
+"#,
+        )
+        .unwrap();
+        for root in [&repo, &linked] {
+            let (cfg, location) = load(root).unwrap();
+            assert!(location.is_none());
+            assert_eq!(cfg.agent.as_deref(), Some("codex"));
+            assert!(cfg.agents.is_empty() && cfg.projects.is_empty());
+            assert_eq!(cfg.post_create.unwrap(), ["global", "personal"]);
+            assert!(cfg.windows.is_some() && cfg.panes.is_none());
+        }
+        let nested = linked.join("backend");
+        fs::create_dir(&nested).unwrap();
+        fs::write(
+            nested.join(".workmux.yaml"),
+            r#"
+agent: team
+post_create: ["<global>", repo]
+panes: [{command: repo}]
+projects: {"~/app": missing.yaml}
+"#,
+        )
+        .unwrap();
+        let (cfg, location) = load(&nested).unwrap();
+        let location = location.unwrap();
+        assert_eq!(location.config_dir, nested);
+        assert_eq!(location.rel_dir, std::path::Path::new("backend"));
+        assert_eq!(cfg.agent.as_deref(), Some("team"));
+        assert_eq!(cfg.post_create.unwrap(), ["global", "personal", "repo"]);
+        assert!(cfg.windows.is_none());
+        assert_eq!(cfg.panes.unwrap()[0].command.as_deref(), Some("repo"));
+        let mut observe = super::project_config_observer();
+        let before = observe(&nested).unwrap();
+        fs::write(&personal, "agent: edited").unwrap();
+        let after = observe(&nested).unwrap();
+        assert_ne!(before, after);
+        fs::remove_file(&personal).unwrap();
+        assert_ne!(after, observe(&nested).unwrap());
+        let explicit = home.join("explicit.yaml");
+        fs::write(&explicit, "post_create: ['<global>', explicit]").unwrap();
+        let (cfg, location) =
+            Config::load_with_location_from_override(&nested, None, Some(&explicit)).unwrap();
+        assert_eq!(cfg.post_create.unwrap(), ["global", "explicit"]);
+        assert!(location.unwrap().rel_dir.as_os_str().is_empty());
+        fs::write(&global, "projects: { '~/app': '~/explicit.yaml' }").unwrap();
+        assert_eq!(load(&linked).unwrap().0.post_create.unwrap(), ["explicit"]);
+        fs::write(&global, "projects: { '~/app': a.yaml, '~/alias': b.yaml }").unwrap();
+        assert!(
+            load(&repo)
+                .unwrap_err()
+                .to_string()
+                .contains("Multiple projects")
+        );
+        fs::write(&global, "projects: { '~/app': projects }").unwrap();
+        assert!(format!("{:#}", load(&repo).unwrap_err()).contains("regular file"));
+        fs::write(&global, "projects: { app: foo.yaml }").unwrap();
+        assert!(
+            load(&repo)
+                .unwrap_err()
+                .to_string()
+                .contains("absolute path")
+        );
+        println!("{}", test_support::ISOLATED_TEST_CANARY);
+    }
 
     #[test]
     fn project_discovery_repository_fallback_is_isolated() {
