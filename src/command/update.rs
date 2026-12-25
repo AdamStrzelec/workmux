@@ -4,6 +4,10 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const REPO: &str = "raine/workmux";
+/// Releases of `REPO` lack this fork's features, so `run` must not install one
+/// over a fork build.
+const IS_FORK: bool = true;
+const FORK_GUIDE: &str = "https://github.com/AdamStrzelec/workmux/blob/adam/AGENTS.md";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const NOTIFY_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
@@ -223,6 +227,13 @@ fn do_update(
 }
 
 pub fn run() -> Result<()> {
+    if IS_FORK {
+        bail!(
+            "This is a fork build. `workmux update` would replace it with the upstream release \
+             and drop the fork's features.\nMerge the release into the fork instead: {FORK_GUIDE}"
+        );
+    }
+
     let current_exe =
         std::env::current_exe().context("Could not determine current executable path")?;
 
@@ -376,9 +387,16 @@ pub fn check_and_notify(config: &crate::config::Config) {
                 "workmux update"
             };
 
-            eprintln!(
-                "Update available: workmux v{CURRENT_VERSION} -> v{latest} (run `{update_cmd}`)"
-            );
+            if IS_FORK {
+                eprintln!(
+                    "Upstream released workmux v{latest}, this fork is at v{CURRENT_VERSION} \
+                     (to merge it: {FORK_GUIDE})"
+                );
+            } else {
+                eprintln!(
+                    "Update available: workmux v{CURRENT_VERSION} -> v{latest} (run `{update_cmd}`)"
+                );
+            }
 
             cache.last_notified = Some(now);
             cache.notify_count = Some(count + 1);
@@ -410,6 +428,12 @@ pub fn run_background_check() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_run_refuses_to_replace_fork_build() {
+        let err = run().unwrap_err().to_string();
+        assert!(err.contains("fork build"), "{err}");
+    }
 
     #[test]
     fn test_platform_suffix_current() {
