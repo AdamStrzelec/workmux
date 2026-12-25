@@ -195,6 +195,7 @@ export default defineConfig({
             { label: "path", slug: "reference/commands/path" },
             { label: "hunk", slug: "reference/commands/hunk" },
             { label: "ports", slug: "reference/commands/ports" },
+            { label: "Fork commands", slug: "reference/commands/fork-commands" },
             { label: "shell", slug: "reference/commands/shell" },
             { label: "dashboard", slug: "reference/commands/dashboard" },
             { label: "sidebar", slug: "reference/commands/sidebar" },

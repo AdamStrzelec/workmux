@@ -1,0 +1,159 @@
+---
+title: "Fork commands"
+description: Commands that exist only in the AdamStrzelec/workmux fork
+---
+
+These commands are not part of upstream workmux. `hunk`, `ports` and `team` have
+their own pages: [hunk](/reference/commands/hunk/), [ports](/reference/commands/ports/),
+[team](/reference/commands/team/).
+
+| Command      | Use it to                                                      |
+| ------------ | -------------------------------------------------------------- |
+| `snapshot`   | Save a worktree's files and go back to them later              |
+| `handoff`    | Print a note for whoever takes over the worktree               |
+| `history`    | Search and read local Claude Code conversations                |
+| `consult`    | Ask another model about files or the branch diff               |
+| `collisions` | See which files are being changed in several worktrees         |
+| `guard`      | See which worktrees changed protected files, and block a merge |
+| `enforce`    | Block plain `git` commits and pushes on protected branches     |
+| `audit`      | See who ran which state-changing command                       |
+| `errors`     | See recent panics and failed commands                          |
+
+`guard`, `enforce` and safety profiles prevent mistakes. They are not a security
+boundary: anyone who can edit the config or the repository can get around them.
+
+## Global config
+
+`guard`, `consult` and `safety_profile` are read only from
+`~/.config/workmux/config.yaml`, so a project cannot switch them off. Everything
+here is optional and off by default.
+
+```yaml
+guard:
+  protected_paths: [".env*", "secrets/**", "*.pem"]
+  review_command: "workmux consult --review" # run before `workmux merge`
+  snapshot_before_send: true # snapshot before `workmux send`
+  snapshot_before_run: true # snapshot before `workmux run`
+  snapshot_keep: 20 # keep only the newest N per branch
+consult:
+  command: "llm -m some-model" # reads the prompt on stdin, prints the answer
+  max_bytes: 200000 # cap on files and diff sent
+safety_profile: safe # trusted (default), safe or review-only
+```
+
+## snapshot
+
+```bash
+workmux snapshot save before-refactor
+workmux snapshot list
+workmux snapshot restore <id>
+workmux snapshot prune --keep 5
+```
+
+Saves tracked, modified and untracked files, but not ignored ones. The branch, the
+index and the history stay as they are. Snapshots are local refs under
+`refs/workmux/snapshots/`.
+
+`restore` first saves the current state as `before-restore`, so it can be undone. It
+restores files only; `--reset-branch` also moves the branch back, and is refused on
+protected branches. Untracked files created after the snapshot are kept.
+
+## handoff
+
+```bash
+workmux handoff
+workmux handoff --prompts 5
+```
+
+Prints Markdown with the branch, its base, commits, uncommitted changes and changed
+files. `--prompts N` adds the last N prompts typed to Claude in this worktree. Read the
+note before sharing it, because prompts can contain secrets.
+
+## history
+
+```bash
+workmux history search "payment webhook"
+workmux history show <id> --last 50
+```
+
+Searches the current worktree's conversations; `--all` covers every project. It is a
+plain, case-insensitive text search. Messages are printed unfiltered, including any
+secrets pasted into them.
+
+## consult
+
+```bash
+workmux consult "Is this safe to run twice?" -f src/job.rs --diff
+workmux consult --review
+```
+
+Builds a prompt from the question, files and branch diff, and pipes it to
+`consult.command`. **That sends your code to whatever service the command uses.** Files
+matching `guard.protected_paths` are left out, but a secret in any other file is not.
+
+`--review` exits with 0 only when the answer starts with `APPROVE`. An empty diff or a
+failing command counts as a rejection.
+
+## collisions
+
+Lists files changed in two or more worktrees of the repository. With
+[`team.dir`](/reference/commands/team/) set it also lists branches that several users'
+agents work on. Exits with 2 when it finds something. The dashboard header shows the
+same count.
+
+## guard
+
+Lists worktrees that changed a file matching `guard.protected_paths`, and exits with 2
+when there are any. A pattern without `/` matches a file name at any depth; one with `/`
+matches the path from the repository root. Files ignored by git are not seen.
+
+`workmux merge` checks the same list and refuses to merge such a branch. Pass
+`--allow-protected` after reviewing the files. With `guard.review_command` set, merge
+also runs that command with the diff on stdin and stops if it fails; `--skip-review`
+skips it.
+
+## enforce
+
+```bash
+workmux enforce install --branches main,release
+workmux enforce status
+workmux enforce uninstall
+```
+
+Installs `pre-commit`, `pre-merge-commit` and `pre-push` hooks for all worktrees of the
+repository. By default they protect `main`, `master` and the default branch. Existing
+hooks from other tools are never overwritten: `install` stops instead. The fork's own
+repository uses `scripts/install-fork-hooks`, so `install` refuses there.
+
+Bypass once with `WORKMUX_ALLOW_PROTECTED=1 git commit ...`. The hooks do not cover
+fast-forward merges or workmux's own commands. For real enforcement use branch
+protection on the server.
+
+## audit
+
+```bash
+workmux audit --last 50
+workmux audit --team
+```
+
+Shows the time, user, action, project, branch and result of commands that change state.
+Arguments and prompts are never logged. Plain `git` commands are not covered. With
+`team.share_audit: true`, entries are also written to the team directory and `--team`
+reads everyone's.
+
+## errors
+
+Shows recent panics and failed commands from a local journal. Running it also clears the
+dashboard's indicator of unseen panics.
+
+## Safety profiles
+
+`safety_profile` limits what this user's workmux may do.
+
+| Profile       | Blocked in workmux                                                                                   | Denied to Claude when workmux starts it                                                         |
+| ------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `safe`        | `hunk` commands that discard work or rewrite history, `merge --allow-protected`, `enforce uninstall` | `git push`, `merge`, `rebase`, `reset --hard`, `clean`, `gh pr merge`, edits to protected files |
+| `review-only` | The same, plus `merge`, `remove` and `rebase`                                                        | The same, plus `git commit` and `git checkout`                                                  |
+
+Both also remove Claude's permission bypass. If the global config is invalid,
+`review-only` applies until it is fixed.
