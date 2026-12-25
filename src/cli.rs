@@ -1905,6 +1905,232 @@ fn print_fish_dynamic_completion() {
     print!("{}", include_str!("scripts/completions/fish_dynamic.fish"));
 }
 
+/// Subcommands of `workmux hunk`.
+#[derive(Debug, Subcommand)]
+pub enum HunkCommand {
+    /// List hunks of the working-tree diff with stable IDs
+    List {
+        /// List staged hunks (git diff --cached)
+        #[arg(long)]
+        staged: bool,
+        /// Only hunks of this file
+        #[arg(long)]
+        file: Option<String>,
+        /// List hunks of a commit instead
+        #[arg(long, conflicts_with = "staged")]
+        commit: Option<String>,
+        /// Show every line with its hunk-relative number
+        #[arg(long)]
+        full: bool,
+        /// Show which commit introduced each line (takes precedence over --full)
+        #[arg(long)]
+        blame: bool,
+    },
+    /// Show one hunk with line numbers
+    Show {
+        id: String,
+        /// Look the hunk up in this commit
+        #[arg(long)]
+        commit: Option<String>,
+    },
+    /// Stage hunks by ID
+    Stage {
+        ids: Vec<String>,
+        /// Hunk-relative line range (e.g. 5-30), single hunk only
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Unstage hunks by ID
+    Unstage {
+        ids: Vec<String>,
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Discard working-tree changes of hunks (not recoverable)
+    Discard {
+        ids: Vec<String>,
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Commit hunks (IDs may carry ranges, e.g. abc1234:5-10)
+    Commit {
+        /// Commit message
+        #[arg(short, long)]
+        message: String,
+        ids: Vec<String>,
+    },
+    /// Reverse-apply hunks of an earlier commit onto the working tree
+    Undo {
+        ids: Vec<String>,
+        /// Commit the hunks come from (see 'hunk list --commit')
+        #[arg(long)]
+        from: String,
+        /// Hunk-relative line range (e.g. 5-30), single hunk only
+        #[arg(long, value_parser = crate::hunk::parse_line_range)]
+        lines: Option<(usize, usize)>,
+    },
+    /// Fold the staged changes into an earlier commit
+    Amend {
+        /// Commit to amend (HEAD, a SHA, HEAD~2, ...)
+        commit: String,
+        /// Allow rewriting a commit that is already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Change the message of an earlier commit
+    Reword {
+        /// Commit to reword (HEAD, a SHA, HEAD~2, ...)
+        commit: String,
+        /// New message; repeat for subject and body paragraphs
+        #[arg(short, long, required = true)]
+        message: Vec<String>,
+        /// Allow rewriting a commit that is already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Fold existing commits (default: HEAD) into an earlier commit
+    Fold {
+        /// Commit that receives the changes
+        target: String,
+        /// Commits to fold in (default: HEAD)
+        #[arg(long, num_args = 1..)]
+        from: Vec<String>,
+        /// Allow rewriting commits that are already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Combine COMMIT through HEAD into a single commit
+    Squash {
+        commit: String,
+        /// New message; repeat for subject and body paragraphs
+        #[arg(short, long, required = true)]
+        message: Vec<String>,
+        /// Squash even if the range contains merge commits
+        #[arg(long)]
+        force: bool,
+        /// Use the current user as author instead of the oldest commit's author
+        #[arg(long)]
+        no_preserve_author: bool,
+        /// Allow rewriting commits that are already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Move a commit to a different position in history
+    Move {
+        commit: String,
+        /// Place it right after this commit
+        #[arg(long, conflicts_with_all = ["before", "to_end"])]
+        after: Option<String>,
+        /// Place it right before this commit
+        #[arg(long, conflicts_with = "to_end")]
+        before: Option<String>,
+        /// Place it at the end of the branch
+        #[arg(long)]
+        to_end: bool,
+        /// Allow rewriting commits that are already on a remote branch
+        #[arg(long)]
+        allow_pushed: bool,
+    },
+    /// Split a commit into several: split REV --pick ID... -m MSG [--pick ...] [--rest-message MSG]
+    Split {
+        /// Commit to split (HEAD, a SHA, HEAD~2, ...)
+        commit: String,
+        /// `--pick ID[:ranges]... -m MSG [-m BODY]` once per new commit, then optionally
+        /// `--rest-message MSG` for the remaining changes and `--allow-pushed`
+        #[arg(allow_hyphen_values = true, num_args = 1.., required = true)]
+        args: Vec<String>,
+    },
+    /// Commit hunks to another branch without checking it out
+    CommitTo {
+        /// Target branch
+        branch: String,
+        /// Commit message
+        #[arg(short, long)]
+        message: String,
+        ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HistoryCommands {
+    /// List conversations of this project, optionally only those mentioning QUERY
+    Search {
+        /// Case-insensitive text to look for in messages
+        query: Option<String>,
+        /// Search every project, not only the current worktree
+        #[arg(long)]
+        all: bool,
+        /// Maximum conversations listed
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the messages of one conversation (id or unique prefix)
+    Show {
+        id: String,
+        /// Look in every project, not only the current worktree
+        #[arg(long)]
+        all: bool,
+        /// Only the last N messages
+        #[arg(long, default_value_t = 30)]
+        last: usize,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnforceCommands {
+    /// Install pre-commit, pre-merge-commit and pre-push hooks
+    Install {
+        /// Protected branches (default: main, master and the default branch)
+        #[arg(long, value_delimiter = ',')]
+        branches: Vec<String>,
+    },
+    /// Remove the hooks installed by workmux (other hooks are left alone)
+    Uninstall,
+    /// Show which hooks are installed
+    Status {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommands {
+    /// Save the working tree (tracked, modified and untracked files)
+    Save {
+        /// Optional label, e.g. "before-agent"
+        label: Option<String>,
+    },
+    /// List snapshots of the current branch
+    List {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete old snapshots of the current branch, keeping the newest N
+    Prune {
+        /// How many of the newest snapshots to keep
+        #[arg(long, default_value_t = 20)]
+        keep: usize,
+    },
+    /// Restore the working tree to a snapshot (current state is saved first)
+    Restore {
+        /// Snapshot id from `workmux snapshot list`
+        id: String,
+        /// Also move the branch back to the commit it had at snapshot time
+        /// (refused on main/master/default branch; undone commits stay in the
+        /// `before-restore` snapshot)
+        #[arg(long)]
+        reset_branch: bool,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2400,230 +2626,4 @@ mod tests {
         assert!(output.contains("__workmux_handles"));
         assert!(output.contains("__workmux_git_branches"));
     }
-}
-
-/// Subcommands of `workmux hunk`.
-#[derive(Debug, Subcommand)]
-pub enum HunkCommand {
-    /// List hunks of the working-tree diff with stable IDs
-    List {
-        /// List staged hunks (git diff --cached)
-        #[arg(long)]
-        staged: bool,
-        /// Only hunks of this file
-        #[arg(long)]
-        file: Option<String>,
-        /// List hunks of a commit instead
-        #[arg(long, conflicts_with = "staged")]
-        commit: Option<String>,
-        /// Show every line with its hunk-relative number
-        #[arg(long)]
-        full: bool,
-        /// Show which commit introduced each line (takes precedence over --full)
-        #[arg(long)]
-        blame: bool,
-    },
-    /// Show one hunk with line numbers
-    Show {
-        id: String,
-        /// Look the hunk up in this commit
-        #[arg(long)]
-        commit: Option<String>,
-    },
-    /// Stage hunks by ID
-    Stage {
-        ids: Vec<String>,
-        /// Hunk-relative line range (e.g. 5-30), single hunk only
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Unstage hunks by ID
-    Unstage {
-        ids: Vec<String>,
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Discard working-tree changes of hunks (not recoverable)
-    Discard {
-        ids: Vec<String>,
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Commit hunks (IDs may carry ranges, e.g. abc1234:5-10)
-    Commit {
-        /// Commit message
-        #[arg(short, long)]
-        message: String,
-        ids: Vec<String>,
-    },
-    /// Reverse-apply hunks of an earlier commit onto the working tree
-    Undo {
-        ids: Vec<String>,
-        /// Commit the hunks come from (see 'hunk list --commit')
-        #[arg(long)]
-        from: String,
-        /// Hunk-relative line range (e.g. 5-30), single hunk only
-        #[arg(long, value_parser = crate::hunk::parse_line_range)]
-        lines: Option<(usize, usize)>,
-    },
-    /// Fold the staged changes into an earlier commit
-    Amend {
-        /// Commit to amend (HEAD, a SHA, HEAD~2, ...)
-        commit: String,
-        /// Allow rewriting a commit that is already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Change the message of an earlier commit
-    Reword {
-        /// Commit to reword (HEAD, a SHA, HEAD~2, ...)
-        commit: String,
-        /// New message; repeat for subject and body paragraphs
-        #[arg(short, long, required = true)]
-        message: Vec<String>,
-        /// Allow rewriting a commit that is already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Fold existing commits (default: HEAD) into an earlier commit
-    Fold {
-        /// Commit that receives the changes
-        target: String,
-        /// Commits to fold in (default: HEAD)
-        #[arg(long, num_args = 1..)]
-        from: Vec<String>,
-        /// Allow rewriting commits that are already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Combine COMMIT through HEAD into a single commit
-    Squash {
-        commit: String,
-        /// New message; repeat for subject and body paragraphs
-        #[arg(short, long, required = true)]
-        message: Vec<String>,
-        /// Squash even if the range contains merge commits
-        #[arg(long)]
-        force: bool,
-        /// Use the current user as author instead of the oldest commit's author
-        #[arg(long)]
-        no_preserve_author: bool,
-        /// Allow rewriting commits that are already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Move a commit to a different position in history
-    Move {
-        commit: String,
-        /// Place it right after this commit
-        #[arg(long, conflicts_with_all = ["before", "to_end"])]
-        after: Option<String>,
-        /// Place it right before this commit
-        #[arg(long, conflicts_with = "to_end")]
-        before: Option<String>,
-        /// Place it at the end of the branch
-        #[arg(long)]
-        to_end: bool,
-        /// Allow rewriting commits that are already on a remote branch
-        #[arg(long)]
-        allow_pushed: bool,
-    },
-    /// Split a commit into several: split REV --pick ID... -m MSG [--pick ...] [--rest-message MSG]
-    Split {
-        /// Commit to split (HEAD, a SHA, HEAD~2, ...)
-        commit: String,
-        /// `--pick ID[:ranges]... -m MSG [-m BODY]` once per new commit, then optionally
-        /// `--rest-message MSG` for the remaining changes and `--allow-pushed`
-        #[arg(allow_hyphen_values = true, num_args = 1.., required = true)]
-        args: Vec<String>,
-    },
-    /// Commit hunks to another branch without checking it out
-    CommitTo {
-        /// Target branch
-        branch: String,
-        /// Commit message
-        #[arg(short, long)]
-        message: String,
-        ids: Vec<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum HistoryCommands {
-    /// List conversations of this project, optionally only those mentioning QUERY
-    Search {
-        /// Case-insensitive text to look for in messages
-        query: Option<String>,
-        /// Search every project, not only the current worktree
-        #[arg(long)]
-        all: bool,
-        /// Maximum conversations listed
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print the messages of one conversation (id or unique prefix)
-    Show {
-        id: String,
-        /// Look in every project, not only the current worktree
-        #[arg(long)]
-        all: bool,
-        /// Only the last N messages
-        #[arg(long, default_value_t = 30)]
-        last: usize,
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum EnforceCommands {
-    /// Install pre-commit, pre-merge-commit and pre-push hooks
-    Install {
-        /// Protected branches (default: main, master and the default branch)
-        #[arg(long, value_delimiter = ',')]
-        branches: Vec<String>,
-    },
-    /// Remove the hooks installed by workmux (other hooks are left alone)
-    Uninstall,
-    /// Show which hooks are installed
-    Status {
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SnapshotCommands {
-    /// Save the working tree (tracked, modified and untracked files)
-    Save {
-        /// Optional label, e.g. "before-agent"
-        label: Option<String>,
-    },
-    /// List snapshots of the current branch
-    List {
-        /// Output as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Delete old snapshots of the current branch, keeping the newest N
-    Prune {
-        /// How many of the newest snapshots to keep
-        #[arg(long, default_value_t = 20)]
-        keep: usize,
-    },
-    /// Restore the working tree to a snapshot (current state is saved first)
-    Restore {
-        /// Snapshot id from `workmux snapshot list`
-        id: String,
-        /// Also move the branch back to the commit it had at snapshot time
-        /// (refused on main/master/default branch; undone commits stay in the
-        /// `before-restore` snapshot)
-        #[arg(long)]
-        reset_branch: bool,
-    },
 }
