@@ -228,7 +228,7 @@ Agent interaction:
 Help and updates:
   docs         Show detailed documentation (renders README.md)
   changelog    Show the changelog (what's new in each version)
-  update       Update workmux to the latest version
+  update       Disabled in this fork (would install the upstream release)
   completions  Generate shell completions
   help         Print help for a command
 
@@ -948,7 +948,7 @@ enum Commands {
     /// Show the changelog (what's new in each version)
     Changelog,
 
-    /// Update workmux to the latest version
+    /// Disabled in this fork: would install the upstream release
     Update,
 
     /// Control a live agent status sidebar in tmux, Zellij or Rex

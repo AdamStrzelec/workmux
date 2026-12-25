@@ -1,5 +1,7 @@
 # Releasing
 
+> Upstream's process. Do not run it in this fork: see [AGENTS.md](AGENTS.md).
+
 Requires [rust-release-tools](https://github.com/raine/rust-release-tools):
 
 ```bash

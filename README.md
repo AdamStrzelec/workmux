@@ -33,19 +33,17 @@ Install fork guard git hooks (block commits on `main`, pushes to upstream, non-m
 scripts/install-fork-hooks
 ```
 
-Update an existing install (after changes were pushed to `adam`):
+Update an existing install (after changes were merged into `adam`):
 
 ```bash
 cd workmux && git pull && cargo install --path .
 ```
 
-Pull author's changes (raine/workmux) into the fork, then into `adam`:
+Do not use `workmux update`, Homebrew or `cargo install workmux`: they install
+upstream's version without the fork's features.
 
-```bash
-git switch main && git fetch upstream && git merge --ff-only upstream/main && git push origin main && git switch adam && git merge main && cargo build && cargo test && cargo install --path . && git push origin adam
-```
-
-On merge conflicts: fix files, for `Cargo.lock` take upstream's (`git checkout --theirs Cargo.lock`, cargo re-adds own deps on build), then `git add -A && git commit --no-edit` and continue with build/test/push.
+To merge the author's changes (raine/workmux), build without a C compiler or
+contribute, follow [AGENTS.md](AGENTS.md).
 
 Default global config, `~/.config/workmux/config.yaml` (create it with `workmux init --global`, or by hand):
 
@@ -220,6 +218,9 @@ for a demo, check them out.
 </table>
 
 ## Installation
+
+> These commands install upstream workmux. For the fork, see
+> [Fork setup](#fork-setup-adamstrzelecworkmux-branch-adam).
 
 **Official sources:** [github.com/raine/workmux](https://github.com/raine/workmux)
 and [workmux.dev](https://workmux.dev/). This project is not affiliated

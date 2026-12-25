@@ -3,6 +3,9 @@ title: "update"
 description: Update workmux to the latest version
 ---
 
+> **Fork:** this command is disabled in fork builds, because it would replace them
+> with an upstream release. See `AGENTS.md` in the repository.
+
 Updates workmux to the latest version by downloading the prebuilt binary from GitHub Releases.
 
 ```bash
