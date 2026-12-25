@@ -122,18 +122,31 @@ pub fn ensure_review_passed(cfg: &GuardConfig, name: &str, target: &str) -> Resu
     };
     let (path, _) = crate::git::find_worktree(name)?;
     let base = crate::git::get_merge_base_in(Some(&path), target)?;
-    let range = format!("{base}...HEAD");
-    let diff = crate::git::unattended_git(Some(&path))?
-        .args(["diff", &range])
-        .output()
-        .context("failed to run git diff")?
-        .stdout;
+    let diff = review_diff(&path, &base)?;
     let ok = run_review(cmd, &path, name, target, &diff)?;
     if ok {
         return Ok(());
     }
     crate::audit::record_action("merge blocked (review failed)".into(), false);
     bail!("merge blocked: review command failed. Fix the findings, or rerun with --skip-review.")
+}
+
+/// Branch diff handed to the review command. Fails rather than returning an
+/// empty diff, so a reviewer never approves changes it did not see.
+fn review_diff(path: &Path, base: &str) -> Result<Vec<u8>> {
+    // The hardened Git sets an empty `diff.external`, which makes a patch diff
+    // fail without `--no-ext-diff`.
+    let out = crate::git::unattended_git(Some(path))?
+        .args(["diff", "--no-ext-diff", &format!("{base}...HEAD"), "--"])
+        .output()
+        .context("failed to run git diff")?;
+    if !out.status.success() {
+        bail!(
+            "failed to diff against {base}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
 }
 
 fn run_review(cmd: &str, dir: &Path, branch: &str, target: &str, diff: &[u8]) -> Result<bool> {
@@ -199,5 +212,32 @@ mod tests {
         assert!(!run_review("exit 3", &d, "b", "main", b"x").unwrap());
         assert!(run_review("grep -q hello", &d, "b", "main", b"hello").unwrap());
         assert!(run_review("test \"$WORKMUX_BRANCH\" = feat", &d, "feat", "main", b"").unwrap());
+    }
+
+    #[test]
+    fn review_diff_contains_the_branch_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a"), "old\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["checkout", "-qb", "feat"]);
+        std::fs::write(dir.path().join("a"), "new\n").unwrap();
+        git(&["commit", "-qam", "change"]);
+
+        let diff = String::from_utf8(review_diff(dir.path(), "main").unwrap()).unwrap();
+        assert!(diff.contains("+new"), "{diff}");
+        assert!(review_diff(dir.path(), "missing").is_err());
     }
 }

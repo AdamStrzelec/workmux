@@ -386,8 +386,8 @@ customize.
 | Option           | Description                                                                                           | Default                     |
 | ---------------- | ----------------------------------------------------------------------------------------------------- | --------------------------- |
 | `main_branch`    | Branch to merge into                                                                                  | Auto-detected               |
-| `base_branch`    | Default base ref for new worktrees, or `auto` for the effective main branch                           | Current branch              |
-| `worktree_dir`   | Directory for worktrees (absolute or relative). Supports `~` and `{project}`.                         | `<project>__worktrees/`     |
+| `base_branch`    | Default base ref for new worktrees, or `auto` for the effective main branch                           | Current branch (dashboard: default branch)              |
+| `worktree_dir`   | Directory for worktrees (absolute or relative). Supports `~` and `{project}`.                         | Where existing worktrees are, else `<project>__worktrees/`     |
 | `window_prefix`    | Prefix for tmux window/session names. Supports `{project}`.                                           | `wm-`                       |
 | `mode`             | Tmux mode (`window` or `session`)                                                                     | `window`                    |
 | `default_session`  | Session to return to when a workmux session closes (session mode)                                     | Previous session            |
@@ -402,8 +402,8 @@ customize.
 Set `base_branch: auto` to create independent work streams from each repository's
 effective main branch. Workmux uses configured `main_branch`, then the local
 `origin/HEAD`, `main`, or `master`. Detection uses local Git state and does not
-fetch. Omitting `base_branch` continues to create branches from the checked-out
-branch.
+fetch. When `base_branch` is omitted, `workmux add` branches from the checked-out
+branch, and the dashboard branches from the default branch.
 
 #### Naming options
 
@@ -683,6 +683,9 @@ The value supports `~` for the home directory and a `{project}` placeholder
 that resolves to the main worktree's directory name. This lets a single
 global config namespace every repo's worktrees under one root, e.g.
 `worktree_dir: ~/.workmux/{project}`.
+
+Without `worktree_dir`, a new worktree joins the directory that most existing
+ones live in. If there is none, it goes to `<project>__worktrees`.
 
 ### Shell alias (recommended)
 

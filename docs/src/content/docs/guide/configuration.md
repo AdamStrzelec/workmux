@@ -115,31 +115,31 @@ Most options have sensible defaults. You only need to configure what you want to
 
 ### Basic options
 
-| Option             | Description                                                                                                                                                               | Default                     |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `main_branch`      | Branch to merge into                                                                                                                                                      | Auto-detected               |
-| `base_branch`      | Default base ref for new worktrees, or `auto` for the effective main branch                                                                                               | Current branch              |
-| `worktree_dir`     | Directory for worktrees (absolute or relative). Supports `~` and `{project}`.                                                                                             | `<project>__worktrees/`     |
-| `nerdfont`         | Enable nerdfont icons (prompted on first run)                                                                                                                             | Prompted                    |
-| `window_prefix`    | Override tmux window/session prefix. Supports `{project}`.                                                                                                                | Icon or `wm-`               |
-| `window_placement` | New window/tab placement. See [window placement](#window-placement).                                                                                                      | `after_current`             |
-| `agent`            | Default agent for `<agent>` placeholder                                                                                                                                   | `claude`                    |
-| `agents`           | Named agent commands (global-only). See [named agents](/guide/agents/#named-agents).                                                                                      | `{}`                        |
-| `prompt_file_only` | Write prompt files without injecting into agent commands                                                                                                                  | `false`                     |
-| `merge_strategy`   | Default merge strategy (`merge`, `rebase`, `squash`)                                                                                                                      | `merge`                     |
-| `merge_keep`       | Keep resources after `workmux merge` by default                                                                                                                           | `false`                     |
-| `theme`            | Dashboard color scheme (see [themes](#themes))                                                                                                                            | `default` (auto dark/light) |
-| `mode`             | Tmux mode (`window` or `session`). See [session mode](/guide/session-mode/).                                                                                              | `window`                    |
-| `default_session`  | Session to return to when a workmux session closes (session mode)                                                                                                         | Previous session            |
-| `projects`         | List of extra repos for the dashboard project picker (`P`), or a mapping to [personal configs](#personal-project-settings), whose checkouts are listed too. Supports `~`. | None                        |
-| `placement`        | Where `workmux add` creates agents: `local` or a remote name. See [remotes](#remotes).                                                                                    | `local`                     |
+| Option             | Description                                                                                                                                                               | Default                                                    |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `main_branch`      | Branch to merge into                                                                                                                                                      | Auto-detected                                              |
+| `base_branch`      | Default base ref for new worktrees, or `auto` for the effective main branch                                                                                               | Current branch (dashboard: default branch)                 |
+| `worktree_dir`     | Directory for worktrees (absolute or relative). Supports `~` and `{project}`.                                                                                             | Where existing worktrees are, else `<project>__worktrees/` |
+| `nerdfont`         | Enable nerdfont icons (prompted on first run)                                                                                                                             | Prompted                                                   |
+| `window_prefix`    | Override tmux window/session prefix. Supports `{project}`.                                                                                                                | Icon or `wm-`                                              |
+| `window_placement` | New window/tab placement. See [window placement](#window-placement).                                                                                                      | `after_current`                                            |
+| `agent`            | Default agent for `<agent>` placeholder                                                                                                                                   | `claude`                                                   |
+| `agents`           | Named agent commands (global-only). See [named agents](/guide/agents/#named-agents).                                                                                      | `{}`                                                       |
+| `prompt_file_only` | Write prompt files without injecting into agent commands                                                                                                                  | `false`                                                    |
+| `merge_strategy`   | Default merge strategy (`merge`, `rebase`, `squash`)                                                                                                                      | `merge`                                                    |
+| `merge_keep`       | Keep resources after `workmux merge` by default                                                                                                                           | `false`                                                    |
+| `theme`            | Dashboard color scheme (see [themes](#themes))                                                                                                                            | `default` (auto dark/light)                                |
+| `mode`             | Tmux mode (`window` or `session`). See [session mode](/guide/session-mode/).                                                                                              | `window`                                                   |
+| `default_session`  | Session to return to when a workmux session closes (session mode)                                                                                                         | Previous session                                           |
+| `projects`         | List of extra repos for the dashboard project picker (`P`), or a mapping to [personal configs](#personal-project-settings), whose checkouts are listed too. Supports `~`. | None                                                       |
+| `placement`        | Where `workmux add` creates agents: `local` or a remote name. See [remotes](#remotes).                                                                                    | `local`                                                    |
 
 Set `base_branch: auto` to create new branches from the effective main branch,
 regardless of the currently checked-out branch. Workmux uses configured
 `main_branch`, then the local `origin/HEAD`, `main`, or `master`. Detection uses
 local Git state and does not fetch. An explicit `workmux add --base` takes
-precedence. When `base_branch` is omitted, new branches use the checked-out
-branch.
+precedence. When `base_branch` is omitted, `workmux add` uses the checked-out
+branch, and the dashboard uses the default branch.
 
 ### Window placement
 
@@ -186,8 +186,9 @@ worktree anchor. Other bare directories are their own anchors. For example,
 
 Regular checkouts named `.my-project` or `my-project.git` keep those names.
 A bare `my-project.git/.bare` uses its parent name `my-project.git` verbatim.
-Without an explicit `worktree_dir`, the default directory is a sibling of
-the anchor, named `<anchor-directory-name>__worktrees`.
+Without an explicit `worktree_dir`, a new worktree joins the directory that
+most existing ones live in. If there is none, it goes to a sibling of the
+anchor, named `<anchor-directory-name>__worktrees`.
 
 Changing a resolved prefix does not rename existing windows or sessions;
 close them before changing the prefix and reopen them afterward. Changing a
