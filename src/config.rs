@@ -1147,6 +1147,11 @@ pub struct Config {
     #[serde(default)]
     pub consult: crate::consult::ConsultConfig,
 
+    /// External programs `workmux cleanup` asks about processes. Global config
+    /// only: a project must not make workmux run its programs.
+    #[serde(default)]
+    pub providers: crate::cleanup::provider::ProvidersConfig,
+
     /// Whether to use nerdfont icons (None = prompt user on first run)
     #[serde(default)]
     pub nerdfont: Option<bool>,
@@ -3463,6 +3468,12 @@ impl Config {
         Self::load_global()
             .map(|(c, _)| c.consult)
             .unwrap_or_default()
+    }
+
+    /// `providers` section of the global config. An invalid config is an error:
+    /// a provider that is silently skipped cannot protect its processes.
+    pub fn global_providers_config() -> anyhow::Result<crate::cleanup::provider::ProvidersConfig> {
+        Self::load_global().map(|(c, _)| c.providers)
     }
 
     /// `guard` section of the global config; defaults when absent or invalid.

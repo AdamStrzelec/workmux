@@ -3,8 +3,10 @@
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::cleanup::owners::{self, ProviderFailure};
 use crate::cleanup::policy::{self, Finding, Verdict};
-use crate::cleanup::{Usage, owners, system, usage};
+use crate::cleanup::{Usage, system, usage};
+use crate::config::Config;
 use crate::util::format_elapsed_secs;
 
 /// Owners listed in the text output.
@@ -14,14 +16,21 @@ const TOP_OWNERS: usize = 10;
 struct Report {
     findings: Vec<Finding>,
     usage: Vec<Usage>,
+    failed_providers: Vec<ProviderFailure>,
 }
 
 pub fn run(min_age_secs: u64, json: bool) -> Result<()> {
+    let providers = Config::global_providers_config()?.owners;
     let processes = system::processes()?;
-    let owners = owners::find(&processes);
+    let (owners, failed_providers) = owners::find(&processes, &providers);
+    let mut findings = policy::findings(&processes, &owners, min_age_secs);
+    if !failed_providers.is_empty() {
+        policy::hold(&mut findings);
+    }
     let report = Report {
-        findings: policy::findings(&processes, &owners, min_age_secs),
+        findings,
         usage: usage(&processes, &owners),
+        failed_providers,
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -41,6 +50,16 @@ fn render(report: &Report) -> String {
             .collect::<Vec<_>>()
     };
     let (close, watch) = (of(Verdict::Close), of(Verdict::Watch));
+
+    for failure in &report.failed_providers {
+        out.push_str(&format!(
+            "Provider '{}' failed: {}\n",
+            failure.provider, failure.error
+        ));
+    }
+    if !report.failed_providers.is_empty() {
+        out.push_str("Until it works, nothing counts as left behind.\n\n");
+    }
 
     if close.is_empty() {
         out.push_str("Nothing left behind.\n");
@@ -135,6 +154,7 @@ mod tests {
                 memory_bytes: 5 * 1024 * 1024,
                 processes: 1,
             }],
+            failed_providers: Vec::new(),
         });
         assert!(text.starts_with("Left behind (1.5 GB):\n"));
         assert!(text.contains("dev server 7 :3000, 2h, closed pane aa: its pane is closed\n"));
@@ -147,8 +167,22 @@ mod tests {
         let text = render(&Report {
             findings: Vec::new(),
             usage: Vec::new(),
+            failed_providers: Vec::new(),
         });
         assert!(text.starts_with("Nothing left behind.\n"));
         assert!(!text.contains("Check yourself"));
+    }
+
+    #[test]
+    fn names_the_provider_that_failed() {
+        let text = render(&Report {
+            findings: Vec::new(),
+            usage: Vec::new(),
+            failed_providers: vec![ProviderFailure {
+                provider: "runner".into(),
+                error: "exited with code 4".into(),
+            }],
+        });
+        assert!(text.starts_with("Provider 'runner' failed: exited with code 4\n"));
     }
 }

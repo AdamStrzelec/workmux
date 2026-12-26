@@ -63,3 +63,59 @@ def test_dev_server_is_left_behind_once_its_window_closes(
     finally:
         if is_running(pid):
             os.kill(pid, signal.SIGKILL)
+
+
+def test_example_provider_follows_the_contract(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path
+):
+    example = Path(__file__).parent.parent / "examples" / "owner-provider.py"
+    result = mux_server.run_command(
+        [
+            str(workmux_exe_path),
+            "provider",
+            "check",
+            "--command",
+            f"{sys.executable} {example}",
+        ]
+    )
+    assert result.stdout.count("✓") == 4, result.stdout
+
+
+def test_check_rejects_a_provider_that_accepts_anything(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path
+):
+    result = mux_server.run_command(
+        [
+            str(workmux_exe_path),
+            "provider",
+            "check",
+            "--command",
+            """echo '{"protocol": 1, "owners": []}'""",
+        ],
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "✗ fails on an unknown verb: exited with code 0" in result.stdout
+
+
+def test_only_the_global_config_adds_providers(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, repo_path: Path
+):
+    env = mux_server
+    marker = repo_path / "started"
+    providers = "providers:\n  owners:\n    - name: {}\n      command: {}\n"
+    (repo_path / ".workmux.yaml").write_text(
+        providers.format("project", f"touch {marker}")
+    )
+    config = env.home_path / ".config" / "workmux" / "config.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(providers.format("broken", "exit 4"))
+
+    result = env.run_command(
+        [str(workmux_exe_path), "cleanup", "--json"], cwd=repo_path
+    )
+
+    assert json.loads(result.stdout)["failed_providers"] == [
+        {"provider": "broken", "error": "exited with code 4"}
+    ]
+    assert not marker.exists(), "a project started its own program"

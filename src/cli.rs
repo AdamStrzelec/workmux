@@ -905,6 +905,12 @@ enum Commands {
         json: bool,
     },
 
+    /// List and check programs that tell `cleanup` who owns a process
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommands,
+    },
+
     /// Re-apply file operations (copy/symlink) to worktrees
     #[command(name = "sync-files")]
     SyncFiles {
@@ -1676,6 +1682,12 @@ pub fn run() -> Result<()> {
         Commands::Cleanup { min_age, json } => {
             command::cleanup::run(min_age.saturating_mul(60), json)
         }
+        Commands::Provider { command } => match command {
+            ProviderCommands::List => command::provider::list(),
+            ProviderCommands::Check { name, command } => {
+                command::provider::check(name.as_deref(), command.as_deref())
+            }
+        },
         Commands::Exec { run_dir } => command::exec::run(&run_dir),
         Commands::SyncFiles { all } => command::sync_files::run(all),
         Commands::Init {
@@ -2062,6 +2074,22 @@ pub enum HunkCommand {
         #[arg(short, long)]
         message: String,
         ids: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProviderCommands {
+    /// Show the configured providers
+    List,
+    /// Test whether a provider follows the contract
+    Check {
+        /// Name from the global config
+        #[arg(required_unless_present = "command", conflicts_with = "command")]
+        name: Option<String>,
+
+        /// Check this command instead of a configured provider
+        #[arg(long)]
+        command: Option<String>,
     },
 }
 
