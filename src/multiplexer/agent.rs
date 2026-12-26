@@ -487,6 +487,11 @@ pub fn is_known_agent(command: &str) -> bool {
     PROFILES.iter().any(|p| p.name() == stem)
 }
 
+/// Whether `name` is the name of a built-in agent. Does no I/O.
+pub fn is_agent_name(name: &str) -> bool {
+    PROFILES.iter().any(|p| p.name() == name)
+}
+
 /// Resolve an agent command to its profile.
 ///
 /// Returns `DefaultProfile` if no specific profile matches.

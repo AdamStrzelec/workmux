@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -169,3 +170,72 @@ def test_only_the_global_config_adds_providers(
         {"provider": "broken", "error": "exited with code 4"}
     ]
     assert not marker.exists(), "a project started its own program"
+
+
+def test_window_limit_closes_the_command_and_spares_the_agent(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, tmp_path: Path
+):
+    env, exe = mux_server, workmux_exe_path
+    # Outside a pane workmux asks the default server; point it to this one.
+    env.env["TMUX"] = f"{env.socket_path},0,0"
+    pids = tmp_path / "pids"
+    command = tmp_path / "command.py"
+    command.write_text("import time\ndata = b'x' * (1200 << 20)\ntime.sleep(120)\n")
+    agent = tmp_path / "agent.py"
+    # The agent keeps asking for memory while its command uses too much. With a
+    # limit set in the kernel this alone would get the agent killed.
+    agent.write_text(
+        "import os, subprocess, time\n"
+        f"child = subprocess.Popen([{sys.executable!r}, {str(command)!r}])\n"
+        f"open({str(pids)!r}, 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
+        "data = []\n"
+        "while True:\n"
+        "    data.append(b'x' * (1 << 20))\n"
+        "    child.poll()\n"
+        "    time.sleep(0.5)\n"
+    )
+    env.new_window("web", detached=True)
+    env.send_keys("web", f"bash -c 'exec -a claude {sys.executable} {agent}'")
+    assert poll_until_file_has_content(pids)
+    agent_pid, command_pid = map(int, pids.read_text().split())
+
+    config = env.home_path / ".config" / "workmux" / "config.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    limit = "cleanup:\n  window_limit_gb: 1\n"
+    config.write_text(limit)
+
+    def windows() -> list[dict]:
+        return json.loads(
+            env.run_command([str(exe), "cleanup", "limit", "--json"]).stdout
+        )
+
+    def actions() -> list[str]:
+        log = env.run_command([str(exe), "cleanup", "log", "--json"]).stdout
+        return (
+            [e["action"] for e in json.loads(log) if e["pid"] == command_pid]
+            if log.startswith("[")
+            else []
+        )
+
+    def largest() -> dict:
+        return max(windows(), key=lambda window: window["memory_bytes"])
+
+    assert poll_until(lambda: largest()["memory_bytes"] > 1 << 30, timeout=20)
+    assert [job["pid"] for job in largest()["jobs"]] == [command_pid]
+
+    watcher = subprocess.Popen([str(exe), "cleanup", "limit", "watch"], env=env.env)
+    try:
+        assert poll_until(lambda: actions() == ["would_close"], timeout=20)
+        assert is_running(command_pid), "by default it only writes to the log"
+
+        # Picked up without a restart.
+        config.write_text(limit + "  window_limit_close: true\n")
+        assert poll_until(lambda: not is_running(command_pid), timeout=20)
+        assert poll_until(lambda: "closed" in actions(), timeout=20)
+        assert is_running(agent_pid)
+    finally:
+        watcher.kill()
+        watcher.wait()
+        for pid in (command_pid, agent_pid):
+            if is_running(pid):
+                os.kill(pid, signal.SIGKILL)

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod capture;
 pub mod changelog;
 pub mod cleanup;
+pub mod cleanup_limit;
 pub mod cleanup_timer;
 pub mod clipboard_read;
 pub mod close;

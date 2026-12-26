@@ -8,29 +8,33 @@
 //! - `policy` decides, without touching the system, what could be closed.
 //!
 //! - `history` tells how long a finding has been there,
-//! - `close` ends the processes of a finding.
+//! - `close` ends the processes of a finding,
+//! - `limit` sums the memory of each window and picks what to close.
 //!
 //! `workmux cleanup` only reports. Processes are closed by `cleanup close` and,
-//! when the global config allows it, by `cleanup auto`.
+//! when the global config allows it, by `cleanup auto` and `cleanup limit watch`.
 
 // Only Linux has a process reader so far; elsewhere the rest is unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 pub mod close;
 pub mod history;
+pub mod limit;
 pub mod owners;
 pub mod policy;
 pub mod provider;
 pub mod system;
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use provider::ClaimState;
 
-/// `cleanup` section of the global config. Affects only `workmux cleanup auto`.
+/// `cleanup` section of the global config. Affects only `workmux cleanup auto`
+/// and `workmux cleanup limit`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CleanupConfig {
@@ -44,9 +48,21 @@ pub struct CleanupConfig {
     /// connections and without a working agent. Unset means never.
     #[serde(default)]
     pub idle_server_minutes: Option<u64>,
+    /// Memory one window may use. Unset means no limit.
+    #[serde(default)]
+    pub window_limit_gb: Option<NonZeroU64>,
+    /// Close the largest command of a window over the limit. When off, it is
+    /// only written to the log.
+    #[serde(default)]
+    pub window_limit_close: bool,
 }
 
 impl CleanupConfig {
+    pub fn window_limit_bytes(&self) -> Option<u64> {
+        self.window_limit_gb
+            .map(|gb| gb.get().saturating_mul(1024 * 1024 * 1024))
+    }
+
     /// Seconds a finding must have been seen for, or `None` to leave it alone.
     pub fn wait_secs(&self, verdict: policy::Verdict) -> Option<u64> {
         let minutes = match verdict {
@@ -213,6 +229,7 @@ mod tests {
             auto_close: true,
             grace_minutes: Some(0),
             idle_server_minutes: Some(60),
+            ..Default::default()
         };
         assert_eq!(config.wait_secs(Close), Some(60));
         assert_eq!(config.wait_secs(Idle), Some(3600));

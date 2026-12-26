@@ -212,6 +212,42 @@ example when the machine slept, it starts from zero.
 workmux knows only tmux panes and systemd units. To add another tool that runs
 processes, connect an owner provider.
 
+### Limit the memory of a window
+
+```bash
+workmux cleanup limit            # memory of each window and its largest commands
+workmux cleanup limit --json
+workmux cleanup limit install    # watch the windows in the background
+workmux cleanup limit remove
+```
+
+Works in tmux on Linux. Set the limit in the global config first:
+
+```yaml
+cleanup:
+  window_limit_gb: 8 # unset by default: no limit
+  window_limit_close: false # default; true closes commands
+```
+
+The limit covers all panes of a window together. When a window stays above it in two
+checks in a row, workmux takes the command that uses the most memory, together with
+everything that command started. By default it only writes `would close` to
+`workmux cleanup log`. With `window_limit_close: true` the command gets 3 seconds to exit
+and is then killed, even if the agent is still using it.
+
+Agents, the shell of each pane, workmux and tmux servers are never closed. An agent is
+recognised by its name or by its status hooks. If the agent itself uses the memory,
+nothing is closed. Commands smaller than 5% of the limit are left alone too.
+
+Windows are checked every 10 seconds, and every second when one is above 80% of its
+limit. A very fast command can go over the limit in between, so leave some memory free.
+Only windows of the default tmux server are
+watched. Config changes apply without a restart. After replacing the workmux program, run
+`workmux cleanup limit install` again.
+
+The limit is not a cgroup limit on purpose. In our tests the kernel killed the agent
+together with the large process, because the agent asked for memory at that moment.
+
 ## Owner providers
 
 An owner provider is any program that tells `cleanup` which processes belong to a tool
