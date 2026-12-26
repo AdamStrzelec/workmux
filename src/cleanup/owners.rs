@@ -32,7 +32,7 @@ pub fn find(
     processes: &[Process],
     providers: &[ProviderConfig],
 ) -> (HashMap<u32, Owner>, Vec<ProviderFailure>) {
-    let mut owners = resolve(processes, &live_panes(), tmux_panes);
+    let mut owners = find_in_panes(processes, &live_panes());
     let mut claims = Vec::new();
     let mut failures = Vec::new();
     for config in providers {
@@ -46,6 +46,11 @@ pub fn find(
     }
     apply_claims(&mut owners, claims, processes);
     (owners, failures)
+}
+
+/// The same without providers, for a caller that has the panes already.
+pub fn find_in_panes(processes: &[Process], live: &[LivePane]) -> HashMap<u32, Owner> {
+    resolve(processes, live, tmux_panes)
 }
 
 /// An agent that is working right now.

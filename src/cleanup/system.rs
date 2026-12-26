@@ -16,6 +16,34 @@ pub fn processes() -> Result<Vec<Process>> {
     anyhow::bail!("workmux cleanup supports only Linux for now")
 }
 
+/// The same processes with only what tells which pane each belongs to, and an
+/// upper bound of the memory of each. Ports, connections and working
+/// directories are left empty.
+///
+/// The bound is the resident size, which the kernel keeps as a counter. The
+/// proportional size that [`memory`] reports is never larger, but the kernel
+/// has to walk all page tables to find it.
+#[cfg(target_os = "linux")]
+pub fn processes_light() -> Result<Vec<Process>> {
+    linux::processes_light()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn processes_light() -> Result<Vec<Process>> {
+    processes()
+}
+
+/// Memory of a process as [`processes`] counts it, 0 when it is gone.
+#[cfg(target_os = "linux")]
+pub fn memory(pid: u32) -> u64 {
+    linux::memory(std::path::Path::new(&format!("/proc/{pid}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn memory(_pid: u32) -> u64 {
+    0
+}
+
 /// Start time of a running process.
 #[cfg(target_os = "linux")]
 pub fn started(pid: u32) -> Option<String> {
@@ -34,11 +62,25 @@ mod linux {
     use super::super::{Process, TmuxEnv};
 
     pub fn processes() -> Result<Vec<Process>> {
+        let sockets = Sockets::read();
+        read_all(|dir, _, process| read_details(dir, &sockets, process))
+    }
+
+    pub fn processes_light() -> Result<Vec<Process>> {
+        let counters = Counters::of_this_machine();
+        read_all(|dir, threads, process| {
+            read_owner(dir, process);
+            process.memory_bytes = resident(dir, &counters, threads);
+        })
+    }
+
+    /// Every process, with `details` called for the ones of the current user
+    /// and given their number of threads.
+    fn read_all(details: impl Fn(&Path, u64, &mut Process)) -> Result<Vec<Process>> {
         // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
         let ticks = ticks_per_second();
         let now = seconds_since_boot().context("cannot read the boot clock")?;
-        let sockets = Sockets::read();
 
         let mut found = Vec::new();
         for entry in fs::read_dir("/proc").context("cannot read /proc")? {
@@ -67,7 +109,7 @@ mod linux {
                 ..Default::default()
             };
             if process.own {
-                read_details(&dir, &sockets, &mut process);
+                details(&dir, stat.threads, &mut process);
             }
             found.push(process);
         }
@@ -80,17 +122,22 @@ mod linux {
         Some(parse_stat(&stat)?.started.to_string())
     }
 
-    fn read_details(dir: &Path, sockets: &Sockets, process: &mut Process) {
+    /// What tells which pane a process belongs to and what it runs.
+    fn read_owner(dir: &Path, process: &mut Process) {
         process.args = fs::read(dir.join("cmdline"))
             .map(|bytes| split_nul(&bytes))
             .unwrap_or_default();
-        process.memory_bytes = memory(dir);
         process.unit = fs::read_to_string(dir.join("cgroup"))
             .ok()
             .and_then(|s| parse_unit(&s));
         process.tmux = fs::read(dir.join("environ"))
             .ok()
             .and_then(|bytes| parse_tmux_env(&split_nul(&bytes)));
+    }
+
+    fn read_details(dir: &Path, sockets: &Sockets, process: &mut Process) {
+        read_owner(dir, process);
+        process.memory_bytes = memory(dir);
         process.cwd = fs::read_link(dir.join("cwd")).ok();
         process.cwd_deleted = process
             .cwd
@@ -132,7 +179,63 @@ mod linux {
         (status == 0).then(|| u64::try_from(time.tv_sec).ok())?
     }
 
-    fn memory(dir: &Path) -> u64 {
+    /// How far the resident size the kernel reports may be below the real one.
+    struct Counters {
+        /// Before Linux 6.16 `statm` leaves out what each CPU or thread has
+        /// not yet added to the total.
+        exact: bool,
+        cpus: u64,
+        page: u64,
+    }
+
+    impl Counters {
+        fn of_this_machine() -> Self {
+            let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+            // SAFETY: sysconf has no preconditions.
+            let (cpus, page) = unsafe {
+                (
+                    libc::sysconf(libc::_SC_NPROCESSORS_CONF),
+                    libc::sysconf(libc::_SC_PAGESIZE),
+                )
+            };
+            Self {
+                exact: has_exact_counters(&release),
+                cpus: u64::try_from(cpus).unwrap_or(1),
+                page: u64::try_from(page).unwrap_or(4096),
+            }
+        }
+
+        fn slack(&self, threads: u64) -> u64 {
+            if self.exact {
+                return 0;
+            }
+            // Three counters (anonymous, file and shared memory), each with up
+            // to a batch of pages per CPU; older kernels keep up to 64 pages
+            // per thread instead.
+            let batch = (2 * self.cpus).max(32);
+            (3 * self.cpus * batch + 64 * threads) * self.page
+        }
+    }
+
+    fn has_exact_counters(release: &str) -> bool {
+        let mut numbers = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse::<u32>().unwrap_or(0));
+        (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (6, 16)
+    }
+
+    /// Never less than [`memory`].
+    fn resident(dir: &Path, counters: &Counters, threads: u64) -> u64 {
+        let pages: Option<u64> = fs::read_to_string(dir.join("statm"))
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse().ok());
+        match pages {
+            Some(pages) => pages * counters.page + counters.slack(threads),
+            None => memory(dir),
+        }
+    }
+
+    pub fn memory(dir: &Path) -> u64 {
         let from = |file: &str, field: &str| {
             fs::read_to_string(dir.join(file))
                 .ok()
@@ -147,6 +250,7 @@ mod linux {
     struct Stat {
         name: String,
         parent: u32,
+        threads: u64,
         started: u64,
     }
 
@@ -161,6 +265,7 @@ mod linux {
         Some(Stat {
             name: stat.get(open + 1..close)?.to_string(),
             parent: fields.get(1)?.parse().ok()?,
+            threads: fields.get(17)?.parse().ok()?,
             started: fields.get(19)?.parse().ok()?,
         })
     }
@@ -270,6 +375,7 @@ mod linux {
                 Some(Stat {
                     name: "tmux: (a) b".into(),
                     parent: 7,
+                    threads: 1,
                     started: 998877,
                 })
             );
@@ -310,6 +416,58 @@ mod linux {
             );
             assert_eq!(env(&["TMUX_PANE=%7"]), None);
             assert_eq!(env(&["TMUX=/tmp/default,123,4"]), None);
+        }
+
+        #[test]
+        fn light_memory_is_never_below_the_full_one() {
+            let me = std::process::id();
+            // Written, so that the pages are resident.
+            let data = std::hint::black_box(vec![1u8; 64 << 20]);
+
+            let light = processes_light().unwrap();
+
+            let light = light.iter().find(|p| p.pid == me).unwrap();
+            let full = memory(Path::new(&format!("/proc/{me}")));
+            // Other tests allocate and free meanwhile.
+            assert!(light.memory_bytes >= data.len() as u64);
+            assert!(full >= data.len() as u64);
+            assert!(!light.args.is_empty());
+            assert!(light.cwd.is_none() && light.listening.is_empty());
+        }
+
+        #[test]
+        fn resident_size_covers_the_proportional_one_of_a_quiet_process() {
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let dir = std::path::PathBuf::from(format!("/proc/{}", child.id()));
+            // Wait until it has settled in its sleep.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+
+            let light = resident(&dir, &Counters::of_this_machine(), 1);
+            let full = memory(&dir);
+
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(full > 0);
+            assert!(light >= full, "{light} < {full}");
+        }
+
+        #[test]
+        fn inexact_counters_add_slack() {
+            assert!(has_exact_counters("7.0.0-48-generic"));
+            assert!(has_exact_counters("6.16.0"));
+            assert!(!has_exact_counters("6.8.0-90-generic"));
+            assert!(!has_exact_counters("5.15.153.1-microsoft-standard-WSL2"));
+            assert!(!has_exact_counters(""));
+            let counters = |exact| Counters {
+                exact,
+                cpus: 4,
+                page: 4096,
+            };
+            assert_eq!(counters(true).slack(10), 0);
+            assert_eq!(counters(false).slack(10), (3 * 4 * 32 + 640) * 4096);
         }
 
         #[test]

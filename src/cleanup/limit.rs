@@ -26,6 +26,9 @@ pub struct Window {
     pub label: String,
     /// Everything in the window, including the agent.
     pub memory_bytes: u64,
+    /// Every process of the window.
+    #[serde(skip)]
+    pub pids: Vec<u32>,
     /// What may be closed, largest first.
     pub jobs: Vec<Job>,
 }
@@ -79,15 +82,15 @@ pub fn windows(
     pids.sort_unstable();
     for pid in pids {
         let (process, pane) = members[&pid];
-        found
-            .entry(&pane.window_id)
-            .or_insert_with(|| Window {
-                id: pane.window_id.clone(),
-                label: pane.label.clone(),
-                memory_bytes: 0,
-                jobs: Vec::new(),
-            })
-            .memory_bytes += process.memory_bytes;
+        let window = found.entry(&pane.window_id).or_insert_with(|| Window {
+            id: pane.window_id.clone(),
+            label: pane.label.clone(),
+            memory_bytes: 0,
+            pids: Vec::new(),
+            jobs: Vec::new(),
+        });
+        window.memory_bytes += process.memory_bytes;
+        window.pids.push(pid);
         if protected.contains(&pid) {
             continue;
         }
@@ -135,6 +138,32 @@ pub fn windows(
             .then_with(|| a.id.cmp(&b.id))
     });
     windows
+}
+
+/// Like [`windows`] for processes whose memory is only an upper bound. Windows
+/// that seem to use more than `limit` get their processes measured with
+/// `exact`, so no window is over the limit unless it really is.
+pub fn measured_windows(
+    processes: &mut [Process],
+    owners: &HashMap<u32, Owner>,
+    panes: &[PaneRoot],
+    agents: &HashSet<u32>,
+    limit: u64,
+    exact: impl Fn(u32) -> u64,
+) -> Vec<Window> {
+    let found = windows(processes, owners, panes, agents);
+    let suspects: HashSet<u32> = found
+        .iter()
+        .filter(|window| window.memory_bytes > limit)
+        .flat_map(|window| window.pids.iter().copied())
+        .collect();
+    if suspects.is_empty() {
+        return found;
+    }
+    for process in processes.iter_mut().filter(|p| suspects.contains(&p.pid)) {
+        process.memory_bytes = exact(process.pid);
+    }
+    windows(processes, owners, panes, agents)
 }
 
 /// Processes that must survive: shells of the panes, agents, workmux, tmux
@@ -337,6 +366,51 @@ mod tests {
             .collect();
         assert_eq!(sums, [("@1", 7), ("@2", 2)]);
         assert_eq!(found[0].jobs[0].pid, 21);
+    }
+
+    #[test]
+    fn only_windows_that_seem_over_the_limit_are_measured() {
+        let mut processes = [
+            process(10, 1, 0, "bash"),
+            process(11, 10, 9, "vitest"),
+            process(20, 1, 0, "bash"),
+            process(21, 20, 10, "next-server"),
+            process(30, 1, 0, "bash"),
+            process(31, 30, 7, "cargo"),
+        ];
+        let owners = processes
+            .iter()
+            .map(|p| (p.pid, pane(&(p.pid / 10).to_string())))
+            .collect();
+        let panes = [root(10, "@1"), root(20, "@2"), root(30, "@3")];
+        let measured = std::cell::RefCell::new(Vec::new());
+
+        let found = measured_windows(
+            &mut processes,
+            &owners,
+            &panes,
+            &HashSet::new(),
+            8 * GB,
+            |pid| {
+                measured.borrow_mut().push(pid);
+                // Process 11 shares most of its memory, process 21 none.
+                match pid {
+                    11 => 2 * GB,
+                    21 => 10 * GB,
+                    _ => 0,
+                }
+            },
+        );
+
+        measured.borrow_mut().sort_unstable();
+        assert_eq!(*measured.borrow(), [10, 11, 20, 21]);
+        let sums: Vec<_> = found
+            .iter()
+            .map(|w| (w.id.as_str(), w.memory_bytes / GB))
+            .collect();
+        assert_eq!(sums, [("@2", 10), ("@3", 7), ("@1", 2)]);
+        assert_eq!(found[0].to_close(8 * GB).unwrap().pid, 21);
+        assert!(found[2].to_close(8 * GB).is_none());
     }
 
     #[test]
