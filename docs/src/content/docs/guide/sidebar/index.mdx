@@ -314,28 +314,39 @@ shows how much memory each agent's window uses and which dev servers run
 in it. A footer sums up the whole account:
 
 ```text
-▌    4.2/8G ↑ · next :3000 +1
+▌  ━━━━━━━━ 4.2G ↑ next :3000 +1
 
- RAM 10/30G · dev 1/2 · limit 8G (log)
- over 04:31 · ⚠ 3 to clean up
+ LIMIT      8G log  LAST OVER   04:31
+ CLEAN UP      ⚠ 3
+
+ RAM        10/30G  DEV           1/2
+ ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
 ```
+
+A bar shows how much of a maximum is used, and its color how close that is:
+
+| Bar   | Shows                                        | Green     | Yellow         | Red               |
+| ----- | -------------------------------------------- | --------- | -------------- | ----------------- |
+| Agent | memory of the window out of its limit        | below 50% | from 50%       | from 80%          |
+| `RAM` | memory of the account out of what it may use | below 80% | from 80%       | from 90%          |
+| `DEV` | dev servers out of `max_dev_servers`         | below it  | at the maximum | above the maximum |
 
 Everything is on by default. Press `m` to open a menu with a checkbox for each
 item. Move with `j`/`k`, press `Space` to switch an item on or off and `Esc` to
 close the menu. `a` switches everything on, or off when everything is already on.
 A click on an item works too.
 
-| Name in the menu   | Config key       | Meaning                                                                                                                              |
-| ------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `window memory`    | `memory`         | Memory of everything in the agent's window                                                                                           |
-| `color near limit` | `limit_colors`   | From half of the limit on, the number is colored and the limit is shown: `4.2/8G`, even with `window memory` off                     |
-| `growth arrow`     | `trend`          | `↑` when the memory of the window has clearly grown in the last three minutes                                                        |
-| `dev server, port` | `dev_server`     | Dev server in the window and its port. `+1` means that there is one more                                                             |
-| `account memory`   | `account_memory` | Memory your account uses and may use. Without systemd: memory of the machine                                                         |
-| `dev server count` | `dev_servers`    | Number of dev servers on the account, and `cleanup.max_dev_servers` if it is set                                                     |
-| `memory limit`     | `limit`          | Limit per window, and whether a command above it is closed (`close`) or only written to the `log`                                    |
-| `last over limit`  | `last_over`      | When the limit watcher last logged a command in a window over the limit: the time for today, otherwise the date. Hidden after 7 days |
-| `to clean up`      | `leftovers`      | Number of processes that `workmux cleanup close` would close                                                                         |
+| Name in the menu   | Config key       | Meaning                                                                                                                                                                    |
+| ------------------ | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `window memory`    | `memory`         | Memory of everything in the agent's window                                                                                                                                 |
+| `color near limit` | `limit_colors`   | Bar and color for the used part of the limit. Without `window memory`, or in a narrow sidebar, the number is colored and shown with the limit from half of it on: `4.2/8G` |
+| `growth arrow`     | `trend`          | `↑` when the memory of the window has clearly grown in the last three minutes                                                                                              |
+| `dev server, port` | `dev_server`     | Dev server in the window and its port. `+1` means that there is one more                                                                                                   |
+| `account memory`   | `account_memory` | Memory your account uses and may use. Without systemd: memory of the machine                                                                                               |
+| `dev server count` | `dev_servers`    | Number of dev servers on the account, and `cleanup.max_dev_servers` if it is set                                                                                           |
+| `memory limit`     | `limit`          | Limit per window, and whether a command above it is closed (`close`) or only written to the `log`                                                                          |
+| `last over limit`  | `last_over`      | When the limit watcher last logged a command in a window over the limit: the time for today, otherwise the date. Hidden after 7 days                                       |
+| `to clean up`      | `leftovers`      | Number of processes that `workmux cleanup close` would close                                                                                                               |
 
 The menu saves your choice in `settings.json` in the state directory
 (`~/.local/state/workmux`), and it applies to every sidebar. Until you change
@@ -366,11 +377,13 @@ the limit watcher runs (`workmux cleanup limit install`). See
   can then be a bit too high.
 - In Zellij the memory and dev servers of a window are not known, so only the footer
   is shown.
-- `!` in the footer means that the account uses at least 80% of its memory or has
-  more dev servers than `max_dev_servers`.
+- Without a known maximum there is no bar, only the number. That is the case for
+  `DEV` when `max_dev_servers` is not set.
 - An item that is on but has nothing to report takes no space. The compact layout
   shows only the memory, and only in a sidebar at least 32 columns wide. The top
-  bar shows none of this. In a low sidebar the footer makes room for the list.
+  bar shows none of this.
+- In a low sidebar the footer makes room for the list: first the empty rows go,
+  then the bars, then the rows above `RAM` and `DEV`.
 
 ## Keybindings
 

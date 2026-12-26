@@ -1,5 +1,5 @@
-//! Draws memory and dev servers: a line below each agent and a footer for the
-//! whole account.
+//! Draws memory and dev servers: a line below each agent and a footer grid for
+//! the whole account.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -25,7 +25,29 @@ const COMPACT_MIN_WIDTH: usize = 30;
 /// Rows the footer leaves to the list.
 const MIN_LIST_ROWS: u16 = 8;
 
-const MAX_FOOTER_LINES: usize = 4;
+/// Columns between the two halves of the footer grid.
+const GRID_GAP: usize = 2;
+
+/// Columns of the bar in an agent's line, and the narrowest line that has one.
+const AGENT_BAR: usize = 8;
+const AGENT_BAR_MIN_WIDTH: usize = 26;
+
+/// One value of the footer: the label on the left, the value on the right and,
+/// for a value out of a known maximum, a bar below them.
+#[derive(Debug, Clone, PartialEq)]
+struct Cell {
+    label: &'static str,
+    value: String,
+    color: Color,
+    /// Used part of the maximum. Above 1.0 when it is exceeded.
+    share: Option<f64>,
+}
+
+impl Cell {
+    fn width(&self) -> usize {
+        display_width(self.label) + 1 + display_width(&self.value)
+    }
+}
 
 /// Body of the extra line of an agent's tile, exactly `width` columns wide.
 /// `None` when there is nothing to show.
@@ -36,6 +58,11 @@ pub(super) fn agent_line(
     is_stale: bool,
 ) -> Option<Vec<Span<'static>>> {
     let window = window_usage(app, agent)?;
+    if width >= AGENT_BAR_MIN_WIDTH
+        && let Some(spans) = agent_bar_line(app, window, width, is_stale)
+    {
+        return Some(spans);
+    }
     let mut spans = memory_spans(app, window, is_stale);
     // A number cut in the middle would be a wrong one.
     while spans_width(&spans) > width {
@@ -59,6 +86,48 @@ pub(super) fn agent_line(
 
     if spans.is_empty() {
         return None;
+    }
+    pad_spans_to_width(&mut spans, width, None);
+    Some(spans)
+}
+
+/// The line with a bar that shows how much of the window's limit is used. The
+/// columns are fixed, so that the lines of all agents align. `None` without a
+/// limit to compare with.
+fn agent_bar_line(
+    app: &SidebarApp,
+    window: &WindowUsage,
+    width: usize,
+    is_stale: bool,
+) -> Option<Vec<Span<'static>>> {
+    let usage = &app.usage;
+    let palette = &app.palette;
+    let used = window.memory_bytes;
+    let limit = usage.limit.filter(|limit| limit.bytes > 0)?.bytes;
+    if used == 0 || !usage.shows(InfoItem::Memory) || !usage.shows(InfoItem::LimitColors) {
+        return None;
+    }
+    let style = |color| Style::default().fg(stale_color(palette, is_stale, color));
+    let color = alert_color(palette, used, limit, 50, 80).unwrap_or(palette.success);
+
+    let mut spans = bar(
+        THIN,
+        used as f64 / limit as f64,
+        AGENT_BAR,
+        style(color),
+        palette,
+    );
+    let number = format!("{}G", number(used));
+    spans.push(Span::styled(format!(" {number:>4}"), style(color)));
+    if usage.shows(InfoItem::Trend) {
+        let arrow = if window.rising { " ↑" } else { "  " };
+        spans.push(Span::styled(arrow, style(palette.warning)));
+    }
+    if usage.shows(InfoItem::DevServer) {
+        let room = width.saturating_sub(spans_width(&spans) + 1);
+        if let Some(text) = server_text(&window.servers, room) {
+            spans.push(Span::styled(format!(" {text}"), style(palette.info)));
+        }
     }
     pad_spans_to_width(&mut spans, width, None);
     Some(spans)
@@ -92,10 +161,18 @@ pub(super) fn render_footer(f: &mut Frame, app: &SidebarApp, area: Rect) -> Rect
         .filter(|_| app.usage.shows(InfoItem::LastOver))
         .map(|at| over_time(&format_local(at), &format_local(now_secs())));
     let width = area.width as usize;
-    let mut lines = footer_lines(footer_segments(app, over), width, app.palette.dimmed);
-
+    let cells = footer_cells(app, over);
     let room = area.height.saturating_sub(MIN_LIST_ROWS) as usize;
-    lines.truncate(room);
+    // The numbers say more than the bars, and the bars more than the space around.
+    let mut lines = Vec::new();
+    for bars in [Bars::Spaced, Bars::Tight, Bars::Hidden] {
+        lines = footer_grid(&cells, width, bars, &app.palette);
+        if lines.len() <= room {
+            break;
+        }
+    }
+    // The bottom rows matter most.
+    lines.drain(..lines.len().saturating_sub(room));
     if lines.is_empty() {
         return area;
     }
@@ -147,7 +224,13 @@ fn memory_spans(app: &SidebarApp, window: &WindowUsage, is_stale: bool) -> Vec<S
         let text = format!("{}/{}G", number(used), limit_number(limit.bytes));
         spans.push(styled(text, color));
     } else if usage.shows(InfoItem::Memory) && used > 0 {
-        spans.push(styled(format!("{}G", number(used)), palette.dimmed));
+        let compared = usage.shows(InfoItem::LimitColors) && usage.limit.is_some();
+        let color = if compared {
+            palette.success
+        } else {
+            palette.dimmed
+        };
+        spans.push(styled(format!("{}G", number(used)), color));
     }
     if usage.shows(InfoItem::Trend) && window.rising {
         let text = if spans.is_empty() { "mem ↑" } else { " ↑" };
@@ -176,86 +259,197 @@ fn server_text(servers: &[DevServer], room: usize) -> Option<String> {
         .or_else(|| (room > 1).then(|| truncate_with_ellipsis(name, room)))
 }
 
-/// Parts of the footer with their colours. `over` is the time a window was last
-/// over the limit.
-fn footer_segments(app: &SidebarApp, over: Option<String>) -> Vec<(String, Color)> {
+/// Values of the footer. `over` is the time a window was last over the limit.
+fn footer_cells(app: &SidebarApp, over: Option<String>) -> Vec<Cell> {
     let usage = &app.usage;
     let palette = &app.palette;
-    // The exclamation mark says the same as the colour.
-    let segment = |text: String, alert: Option<Color>| match alert {
-        Some(color) => (format!("{text}!"), color),
-        None => (text, palette.dimmed),
+    let plain = |label, value, color| Cell {
+        label,
+        value,
+        color,
+        share: None,
     };
 
-    let mut segments = Vec::new();
+    let mut cells = Vec::new();
     if usage.shows(InfoItem::AccountMemory)
         && let Some(account) = usage.account
     {
         let used = number(account.used_bytes);
-        segments.push(match account.total_bytes.filter(|total| *total > 0) {
-            Some(total) => segment(
-                format!("RAM {used}/{}G", number(total).trim_end_matches(".0")),
-                alert_color(palette, account.used_bytes, total, 80, 90),
-            ),
-            None => segment(format!("RAM {used}G"), None),
+        cells.push(match account.total_bytes.filter(|total| *total > 0) {
+            Some(total) => Cell {
+                label: "RAM",
+                value: format!("{used}/{}G", number(total).trim_end_matches(".0")),
+                color: alert_color(palette, account.used_bytes, total, 80, 90)
+                    .unwrap_or(palette.success),
+                share: Some(account.used_bytes as f64 / total as f64),
+            },
+            None => plain("RAM", format!("{used}G"), palette.text),
         });
     }
     if usage.shows(InfoItem::DevServers)
         && let Some(count) = usage.dev_servers
     {
         match usage.max_dev_servers {
-            Some(max) => segments.push(segment(
-                format!("dev {count}/{max}"),
-                (count > max as usize).then_some(palette.warning),
-            )),
-            None if count > 0 => segments.push(segment(format!("dev {count}"), None)),
+            Some(max) => cells.push(Cell {
+                label: "DEV",
+                value: format!("{count}/{max}"),
+                color: if count > max as usize {
+                    palette.danger
+                } else if count > 0 && count == max as usize {
+                    palette.warning
+                } else {
+                    palette.success
+                },
+                share: Some(count as f64 / f64::from(max.max(1))),
+            }),
+            None if count > 0 => cells.push(plain("DEV", count.to_string(), palette.text)),
             None => {}
         }
     }
-    let limit = usage.limit.filter(|_| usage.shows(InfoItem::Limit));
-    if let Some(limit) = limit {
+    if let Some(limit) = usage.limit.filter(|_| usage.shows(InfoItem::Limit)) {
         let action = if limit.closes { "close" } else { "log" };
-        let text = format!("limit {}G ({action})", limit_number(limit.bytes));
-        segments.push(segment(text, None));
+        let value = format!("{}G {action}", limit_number(limit.bytes));
+        cells.push(plain("LIMIT", value, palette.info));
     }
     if let Some(over) = over {
-        let text = if limit.is_some() {
-            format!("over {over}")
+        // Only today's has a time.
+        let color = if over.contains(':') {
+            palette.warning
         } else {
-            format!("limit over {over}")
+            palette.text
         };
-        segments.push(segment(text, None));
+        cells.push(plain("LAST OVER", over, color));
     }
     if usage.shows(InfoItem::Leftovers)
         && let Some(count) = usage.leftovers.filter(|count| *count > 0)
     {
-        segments.push((format!("⚠ {count} to clean up"), palette.warning));
+        cells.push(plain("CLEAN UP", format!("⚠ {count}"), palette.warning));
     }
-    segments
+    // The bars stay together at the bottom.
+    cells.sort_by_key(|cell| cell.share.is_some());
+    cells
 }
 
-/// Fill lines of `width` columns with whole segments.
-fn footer_lines(segments: Vec<(String, Color)>, width: usize, dimmed: Color) -> Vec<Line<'static>> {
-    let room = width.saturating_sub(1);
-    if room == 0 {
+/// How the footer draws its bars.
+#[derive(Clone, Copy, PartialEq)]
+enum Bars {
+    /// With an empty row above and below.
+    Spaced,
+    Tight,
+    Hidden,
+}
+
+/// Two cells side by side when all of them fit, else one below the other.
+fn footer_grid(
+    cells: &[Cell],
+    width: usize,
+    bars: Bars,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    // One blank column at each edge.
+    let inner = width.saturating_sub(2);
+    if inner == 0 {
         return Vec::new();
     }
+    let half = inner.saturating_sub(GRID_GAP) / 2;
+    let (columns, cell_width) = if cells.iter().all(|cell| cell.width() <= half) {
+        (2, half)
+    } else {
+        (1, inner)
+    };
+
+    let line = |parts: Vec<Vec<Span<'static>>>| {
+        let mut spans = Vec::new();
+        for (idx, part) in parts.into_iter().enumerate() {
+            spans.push(Span::raw(" ".repeat(if idx == 0 { 1 } else { GRID_GAP })));
+            spans.extend(part);
+        }
+        Line::from(spans)
+    };
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (text, color) in segments {
-        let text = truncate_with_ellipsis(&text, room);
-        let needed = display_width(SEPARATOR) + display_width(&text);
-        let span = Span::styled(text, Style::default().fg(color));
-        match lines.last_mut() {
-            Some(line) if spans_width(&line.spans) + needed <= width => {
-                line.spans
-                    .push(Span::styled(SEPARATOR, Style::default().fg(dimmed)));
-                line.spans.push(span);
+    let groups = cells.chunk_by(|a, b| a.share.is_some() == b.share.is_some());
+    for row in groups.flat_map(|group| group.chunks(columns)) {
+        let has_bar = row.iter().any(|cell| cell.share.is_some());
+        if has_bar && bars == Bars::Spaced && lines.last().is_some_and(|last| last.width() > 0) {
+            lines.push(Line::default());
+        }
+        lines.push(line(
+            row.iter()
+                .map(|cell| cell_text(cell, cell_width, palette))
+                .collect(),
+        ));
+        if bars != Bars::Hidden && has_bar {
+            lines.push(line(
+                row.iter()
+                    .map(|cell| match cell.share {
+                        Some(share) => bar(
+                            THICK,
+                            share,
+                            cell_width,
+                            Style::default().fg(cell.color),
+                            palette,
+                        ),
+                        None => vec![Span::raw(" ".repeat(cell_width))],
+                    })
+                    .collect(),
+            ));
+            if bars == Bars::Spaced {
+                lines.push(Line::default());
             }
-            _ => lines.push(Line::from(vec![Span::raw(" "), span])),
         }
     }
-    lines.truncate(MAX_FOOTER_LINES);
     lines
+}
+
+/// The label and the value at the two ends of `width` columns. Without room for
+/// both only the value is left.
+fn cell_text(cell: &Cell, width: usize, palette: &ThemePalette) -> Vec<Span<'static>> {
+    let label = if cell.width() <= width {
+        cell.label
+    } else {
+        ""
+    };
+    let value = truncate_with_ellipsis(&cell.value, width);
+    let gap = width.saturating_sub(display_width(label) + display_width(&value));
+    vec![
+        Span::styled(label, Style::default().fg(palette.dimmed)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(value, Style::default().fg(cell.color)),
+    ]
+}
+
+/// The character of a bar next to the text of an agent: a line in the middle of
+/// the row.
+const THIN: &str = "━";
+/// The character of a bar in the footer. It leaves a gap below the text above it.
+const THICK: &str = "▆";
+
+/// A bar of `width` columns. It is empty only for nothing and full only from the
+/// maximum on, so rounding hides neither.
+fn bar(
+    column: &str,
+    share: f64,
+    width: usize,
+    filled: Style,
+    palette: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let columns = if share <= 0.0 {
+        0
+    } else if share >= 1.0 {
+        width
+    } else {
+        let most = width.saturating_sub(1).max(1);
+        ((share * width as f64).round() as usize)
+            .clamp(1, most)
+            .min(width)
+    };
+    vec![
+        Span::styled(column.repeat(columns), filled),
+        Span::styled(
+            column.repeat(width.saturating_sub(columns)),
+            Style::default().fg(palette.border),
+        ),
+    ]
 }
 
 /// The time for today and the date for other days. Both arguments have the form
@@ -421,14 +615,21 @@ mod tests {
         })
     }
 
-    fn segments(app: &SidebarApp, over: Option<&str>) -> Vec<(String, Color)> {
-        footer_segments(app, over.map(str::to_string))
+    fn cells(app: &SidebarApp, over: Option<&str>) -> Vec<(String, Color)> {
+        footer_cells(app, over.map(str::to_string))
+            .into_iter()
+            .map(|cell| (format!("{} {}", cell.label, cell.value), cell.color))
+            .collect()
     }
 
-    fn footer(app: &SidebarApp, width: usize) -> Vec<String> {
-        footer_lines(segments(app, Some("04:31")), width, Color::Reset)
+    fn footer(app: &SidebarApp, width: usize, bars: Bars) -> Vec<String> {
+        let cells = footer_cells(app, Some("04:31".to_string()));
+        footer_grid(&cells, width, bars, &app.palette)
             .iter()
-            .map(|line| text(&line.spans))
+            .map(|line| {
+                assert!(line.width() <= width, "{line:?}");
+                text(&line.spans).trim_end().to_string()
+            })
             .collect()
     }
 
@@ -463,7 +664,9 @@ mod tests {
     #[test]
     fn agent_line_fits_wide_and_narrow_tiles() {
         let calm = app_with_window(&InfoItem::ALL, 11, false, &["next:3000"]);
-        assert_eq!(line(&calm, 32).unwrap(), "1.1G · next :3000");
+        assert_eq!(line(&calm, 32).unwrap(), "━━━━━━━━ 1.1G   next :3000");
+        assert_eq!(line(&calm, 26).unwrap(), "━━━━━━━━ 1.1G   next :3000");
+        assert_eq!(line(&calm, 25).unwrap(), "1.1G · next :3000");
         assert_eq!(line(&calm, 19).unwrap(), "1.1G · next :3000");
         assert_eq!(line(&calm, 13).unwrap(), "1.1G · next");
         assert_eq!(line(&calm, 9).unwrap(), "1.1G · n…");
@@ -471,11 +674,12 @@ mod tests {
         assert_eq!(line(&calm, 3).unwrap(), "ne…");
 
         let busy = app_with_window(&InfoItem::ALL, 42, true, &["next:3000", "vite:5173"]);
-        assert_eq!(line(&busy, 32).unwrap(), "4.2/8G ↑ · next :3000 +1");
+        assert_eq!(line(&busy, 32).unwrap(), "━━━━━━━━ 4.2G ↑ next :3000 +1");
         assert_eq!(line(&busy, 19).unwrap(), "4.2/8G ↑ · next +1");
 
         let no_port = app_with_window(&InfoItem::ALL, 120, false, &["next"]);
-        assert_eq!(line(&no_port, 32).unwrap(), "12/8G · next");
+        assert_eq!(line(&no_port, 32).unwrap(), "━━━━━━━━  12G   next");
+        assert_eq!(line(&no_port, 19).unwrap(), "12/8G · next");
     }
 
     #[test]
@@ -489,24 +693,66 @@ mod tests {
 
     #[test]
     fn colour_and_limit_appear_at_the_thresholds() {
-        let shown = |memory| {
+        let shown = |memory, width, number: usize| {
             let app = app_with_window(&InfoItem::ALL, memory, false, &[]);
-            let spans = agent_line(&app, &agent(), 32, false).unwrap();
-            (spans[0].content.to_string(), spans[0].style.fg.unwrap())
+            let spans = agent_line(&app, &agent(), width, false).unwrap();
+            let number = &spans[number];
+            (
+                number.content.trim().to_string(),
+                number.style.fg.unwrap(),
+                spans[0].style.fg.unwrap(),
+            )
         };
         let palette = app(&[]).palette;
-        assert_eq!(shown(39), ("3.9G".to_string(), palette.dimmed));
-        assert_eq!(shown(40), ("4.0/8G".to_string(), palette.warning));
-        assert_eq!(shown(63), ("6.3/8G".to_string(), palette.warning));
-        assert_eq!(shown(64), ("6.4/8G".to_string(), palette.danger));
-        assert_eq!(shown(120), ("12/8G".to_string(), palette.danger));
+
+        // The number follows the two parts of the bar and has its colour.
+        let wide = |memory| {
+            let (number, color, bar) = shown(memory, 32, 2);
+            assert_eq!(color, bar);
+            (number, color)
+        };
+        assert_eq!(wide(39), ("3.9G".to_string(), palette.success));
+        assert_eq!(wide(40), ("4.0G".to_string(), palette.warning));
+        assert_eq!(wide(63), ("6.3G".to_string(), palette.warning));
+        assert_eq!(wide(64), ("6.4G".to_string(), palette.danger));
+        assert_eq!(wide(120), ("12G".to_string(), palette.danger));
+
+        let narrow = |memory| {
+            let (number, color, _) = shown(memory, 19, 0);
+            (number, color)
+        };
+        assert_eq!(narrow(39), ("3.9G".to_string(), palette.success));
+        assert_eq!(narrow(40), ("4.0/8G".to_string(), palette.warning));
+        assert_eq!(narrow(63), ("6.3/8G".to_string(), palette.warning));
+        assert_eq!(narrow(64), ("6.4/8G".to_string(), palette.danger));
+        assert_eq!(narrow(120), ("12/8G".to_string(), palette.danger));
+    }
+
+    #[test]
+    fn bar_is_empty_and_full_only_at_the_ends() {
+        let palette = app(&[]).palette;
+        let filled = |share, width| {
+            let spans = bar(THIN, share, width, Style::default(), &palette);
+            assert_eq!(spans_width(&spans), width);
+            spans_width(&spans[..1])
+        };
+        assert_eq!(filled(0.0, 8), 0);
+        assert_eq!(filled(0.001, 8), 1);
+        assert_eq!(filled(0.5, 8), 4);
+        assert_eq!(filled(0.999, 8), 7);
+        assert_eq!(filled(1.0, 8), 8);
+        assert_eq!(filled(3.0, 8), 8);
+        for width in 0..3 {
+            filled(0.5, width);
+        }
     }
 
     #[test]
     fn fractional_and_missing_limits() {
         let mut app = app_with_window(&InfoItem::ALL, 13, false, &[]);
         app.usage.limit.as_mut().unwrap().bytes = gb(25);
-        assert_eq!(line(&app, 32).unwrap(), "1.3/2.5G");
+        assert_eq!(line(&app, 32).unwrap(), "━━━━━━━━ 1.3G");
+        assert_eq!(line(&app, 19).unwrap(), "1.3/2.5G");
         app.usage.limit = None;
         assert_eq!(line(&app, 32).unwrap(), "1.3G");
     }
@@ -527,8 +773,13 @@ mod tests {
     fn stale_agents_are_dimmed() {
         let app = app_with_window(&InfoItem::ALL, 70, true, &["next:3000"]);
         let spans = agent_line(&app, &agent(), 32, true).unwrap();
-        assert_eq!(text(&spans).trim_end(), "7.0/8G ↑ · next :3000");
-        for span in spans.iter().filter(|span| !span.content.trim().is_empty()) {
+        assert_eq!(text(&spans).trim_end(), "━━━━━━━━ 7.0G ↑ next :3000");
+        // The second span is the unused part of the bar.
+        assert_eq!(spans[1].style.fg, Some(app.palette.border));
+        for (idx, span) in spans.iter().enumerate() {
+            if idx == 1 || span.content.trim().is_empty() {
+                continue;
+            }
             assert_eq!(span.style.fg, Some(app.palette.dimmed), "{span:?}");
         }
     }
@@ -565,30 +816,41 @@ mod tests {
     }
 
     #[test]
-    fn footer_wraps_whole_segments() {
+    fn footer_is_a_grid_with_the_bars_at_the_bottom() {
         let app = full_footer_app();
+        let bar = "▆".repeat(17);
         assert_eq!(
-            footer(&app, 38),
+            footer(&app, 38, Bars::Spaced),
             [
-                " RAM 10/30G · dev 1/2 · limit 8G (log)",
-                " over 04:31 · ⚠ 3 to clean up",
+                " LIMIT      8G log  LAST OVER   04:31",
+                " CLEAN UP      ⚠ 3",
+                "",
+                " RAM        10/30G  DEV           1/2",
+                &format!(" {bar}  {bar}"),
+                "",
+            ]
+        );
+        let bar = format!(" {}", "▆".repeat(23));
+        assert_eq!(
+            footer(&app, 25, Bars::Spaced),
+            [
+                " LIMIT            8G log",
+                " LAST OVER         04:31",
+                " CLEAN UP            ⚠ 3",
+                "",
+                " RAM              10/30G",
+                &bar,
+                "",
+                " DEV                 1/2",
+                &bar,
+                "",
             ]
         );
         assert_eq!(
-            footer(&app, 25),
-            [
-                " RAM 10/30G · dev 1/2",
-                " limit 8G (log)",
-                " over 04:31",
-                " ⚠ 3 to clean up",
-            ]
+            footer(&app, 8, Bars::Hidden),
+            [" 8G log", "  04:31", "    ⚠ 3", " 10/30G", "    1/2"]
         );
-        // The fifth line does not fit.
-        assert_eq!(
-            footer(&app, 8),
-            [" RAM 10…", " dev 1/2", " limit…", " over 0…"]
-        );
-        assert!(footer(&app, 1).is_empty());
+        assert!(footer(&app, 2, Bars::Spaced).is_empty());
     }
 
     #[test]
@@ -600,60 +862,69 @@ mod tests {
                 used_bytes: gb(used),
                 total_bytes: total,
             });
-            segments(&app, None).remove(0)
+            cells(&app, None).remove(0)
         };
         let total = Some(gb(300));
         assert_eq!(
             shown(239, total),
-            ("RAM 24/30G".to_string(), palette.dimmed)
+            ("RAM 24/30G".to_string(), palette.success)
         );
         assert_eq!(
             shown(240, total),
-            ("RAM 24/30G!".to_string(), palette.warning)
+            ("RAM 24/30G".to_string(), palette.warning)
         );
         assert_eq!(
             shown(270, total),
-            ("RAM 27/30G!".to_string(), palette.danger)
+            ("RAM 27/30G".to_string(), palette.danger)
         );
         assert_eq!(
             shown(31, Some(gb(80))),
-            ("RAM 3.1/8G".to_string(), palette.dimmed)
+            ("RAM 3.1/8G".to_string(), palette.success)
         );
-        assert_eq!(shown(100, None), ("RAM 10G".to_string(), palette.dimmed));
+        assert_eq!(shown(100, None), ("RAM 10G".to_string(), palette.text));
     }
 
     #[test]
-    fn dev_servers_warn_above_the_maximum() {
+    fn dev_servers_warn_from_the_maximum_on() {
         let palette = app(&[]).palette;
         let mut app = app(&[InfoItem::DevServers]);
         let mut shown = |count, max| {
             app.usage.dev_servers = Some(count);
             app.usage.max_dev_servers = max;
-            segments(&app, None).pop()
+            cells(&app, None).pop()
         };
         assert_eq!(
+            shown(0, Some(2)),
+            Some(("DEV 0/2".to_string(), palette.success))
+        );
+        assert_eq!(
+            shown(1, Some(2)),
+            Some(("DEV 1/2".to_string(), palette.success))
+        );
+        assert_eq!(
             shown(2, Some(2)),
-            Some(("dev 2/2".to_string(), palette.dimmed))
+            Some(("DEV 2/2".to_string(), palette.warning))
         );
         assert_eq!(
             shown(3, Some(2)),
-            Some(("dev 3/2!".to_string(), palette.warning))
+            Some(("DEV 3/2".to_string(), palette.danger))
         );
         assert_eq!(
-            shown(0, Some(2)),
-            Some(("dev 0/2".to_string(), palette.dimmed))
+            shown(0, Some(0)),
+            Some(("DEV 0/0".to_string(), palette.success))
         );
-        assert_eq!(shown(1, None), Some(("dev 1".to_string(), palette.dimmed)));
+        assert_eq!(
+            shown(1, Some(0)),
+            Some(("DEV 1/0".to_string(), palette.danger))
+        );
+        assert_eq!(shown(1, None), Some(("DEV 1".to_string(), palette.text)));
         assert_eq!(shown(0, None), None);
     }
 
     #[test]
     fn limit_and_leftovers() {
         let texts = |app: &SidebarApp, over| -> Vec<String> {
-            segments(app, over)
-                .into_iter()
-                .map(|(text, _)| text)
-                .collect()
+            cells(app, over).into_iter().map(|(text, _)| text).collect()
         };
         let mut app = app(&[InfoItem::Limit, InfoItem::LastOver, InfoItem::Leftovers]);
         app.usage.leftovers = Some(0);
@@ -663,13 +934,13 @@ mod tests {
         });
         assert_eq!(
             texts(&app, Some("04:31")),
-            ["limit 2.5G (close)", "over 04:31"]
+            ["LIMIT 2.5G close", "LAST OVER 04:31"]
         );
         app.usage.limit = None;
         app.usage.leftovers = Some(3);
         assert_eq!(
             texts(&app, Some("12-24")),
-            ["limit over 12-24", "⚠ 3 to clean up"]
+            ["LAST OVER 12-24", "CLEAN UP ⚠ 3"]
         );
         // Sent for the colours, but the footer item is off.
         app.usage.items = vec![InfoItem::LimitColors];
@@ -691,24 +962,29 @@ mod tests {
     #[test]
     fn footer_gives_way_to_the_list() {
         let app = full_footer_app();
-        let first = " RAM 10/30G · dev 1/2 · limit 8G (log)";
-        let second = " ⚠ 3 to clean up";
+        let divider = "─".repeat(38);
+        let divider = divider.as_str();
+        let other = " LIMIT      8G log  CLEAN UP      ⚠ 3";
+        let numbers = " RAM        10/30G  DEV           1/2";
+        let bars = format!(" {0}  {0}", "▆".repeat(17));
+        let bars = bars.as_str();
 
         let (list, rows) = drawn(&app, 38, 20);
-        assert_eq!(list, Rect::new(0, 0, 38, 17));
-        assert_eq!(rows[16], "");
-        assert_eq!(rows[17], "─".repeat(38));
-        assert_eq!(rows[18..], [first, second]);
+        assert_eq!(list, Rect::new(0, 0, 38, 14));
+        assert_eq!(rows[13], "");
+        assert_eq!(rows[14..], [divider, other, "", numbers, bars, ""]);
 
-        let (list, rows) = drawn(&app, 38, 10);
-        assert_eq!(list.height, 8);
-        assert_eq!(rows[8..], [first, second]);
-
-        let (list, rows) = drawn(&app, 38, 9);
-        assert_eq!(list.height, 8);
-        assert_eq!(rows[8], first);
-
-        assert_eq!(drawn(&app, 38, 8).0.height, 8);
+        let shown = |height| {
+            let (list, rows) = drawn(&app, 38, height);
+            assert_eq!(list.height, 8);
+            rows[8..].to_vec()
+        };
+        assert_eq!(shown(13), [other, "", numbers, bars, ""]);
+        assert_eq!(shown(12), [divider, other, numbers, bars]);
+        assert_eq!(shown(11), [other, numbers, bars]);
+        assert_eq!(shown(10), [other, numbers]);
+        assert_eq!(shown(9), [numbers]);
+        assert!(shown(8).is_empty());
     }
 
     #[test]
