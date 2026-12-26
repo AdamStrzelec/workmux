@@ -894,10 +894,13 @@ enum Commands {
         force: bool,
     },
 
-    /// Show tests, browsers and dev servers that agents left running
+    /// Show or close tests, browsers and dev servers that agents left running
     Cleanup {
+        #[command(subcommand)]
+        command: Option<CleanupCommands>,
+
         /// Skip processes younger than this many minutes
-        #[arg(long, default_value = "10")]
+        #[arg(long, default_value = "10", global = true)]
         min_age: u64,
 
         /// Output as JSON
@@ -1679,8 +1682,25 @@ pub fn run() -> Result<()> {
         Commands::ReapAgents { hours, force } => {
             command::reap_agents::run(hours.saturating_mul(3600), force)
         }
-        Commands::Cleanup { min_age, json } => {
-            command::cleanup::run(min_age.saturating_mul(60), json)
+        Commands::Cleanup {
+            command,
+            min_age,
+            json,
+        } => {
+            let min_age_secs = min_age.saturating_mul(60);
+            match command {
+                None => command::cleanup::report(min_age_secs, json),
+                Some(CleanupCommands::Close { pids, yes }) => {
+                    command::cleanup::close_now(min_age_secs, &pids, yes)
+                }
+                Some(CleanupCommands::Auto) => command::cleanup::auto(min_age_secs),
+                Some(CleanupCommands::Log { last, json }) => command::cleanup::show_log(last, json),
+                Some(CleanupCommands::Timer { command }) => match command {
+                    CleanupTimerCommands::Install => command::cleanup_timer::install(),
+                    CleanupTimerCommands::Remove => command::cleanup_timer::remove(),
+                    CleanupTimerCommands::Status => command::cleanup_timer::status(),
+                },
+            }
         }
         Commands::Provider { command } => match command {
             ProviderCommands::List => command::provider::list(),
@@ -2075,6 +2095,46 @@ pub enum HunkCommand {
         message: String,
         ids: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum CleanupCommands {
+    /// Close what was left behind, after asking
+    Close {
+        /// Close only these processes from the report, also from "Check yourself"
+        pids: Vec<u32>,
+
+        /// Do not ask
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// One run of the timer: log or close what stayed left behind
+    Auto,
+    /// Show what was closed or would have been
+    Log {
+        /// Number of entries
+        #[arg(long, default_value = "50")]
+        last: usize,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run `cleanup auto` every five minutes
+    Timer {
+        #[command(subcommand)]
+        command: CleanupTimerCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum CleanupTimerCommands {
+    /// Install or update the systemd user timer
+    Install,
+    /// Stop the timer and delete its files
+    Remove,
+    /// Show whether it runs and what it may do
+    Status,
 }
 
 #[derive(Subcommand)]

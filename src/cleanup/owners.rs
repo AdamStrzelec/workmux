@@ -6,13 +6,17 @@
 //! serve the same purpose.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::Result;
 use serde::Serialize;
 
 use super::provider::{self, Claim, ClaimState, ProviderConfig};
 use super::{Owner, Process};
-use crate::multiplexer::{create_backend, detect_backend};
+use crate::multiplexer::{AgentStatus, create_backend, detect_backend};
+use crate::ports::worktree_root;
+use crate::state::StateStore;
 
 const PANE_SCOPE: &str = "tmux-spawn-";
 
@@ -42,6 +46,51 @@ pub fn find(
     }
     apply_claims(&mut owners, claims, processes);
     (owners, failures)
+}
+
+/// An agent that is working right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingAgent {
+    pub pane_pid: u32,
+    pub workdir: PathBuf,
+}
+
+pub fn working_agents() -> Result<Vec<WorkingAgent>> {
+    let agents = StateStore::open_read_only()?.list_all_agents()?;
+    Ok(agents
+        .into_iter()
+        .filter(|agent| agent.status == Some(AgentStatus::Working))
+        .map(|agent| WorkingAgent {
+            pane_pid: agent.pane_pid,
+            workdir: agent.workdir,
+        })
+        .collect())
+}
+
+/// Processes that a working agent may be using: the ones of its pane and the
+/// ones running in its worktree.
+pub fn used_by_agents(
+    processes: &[Process],
+    owners: &HashMap<u32, Owner>,
+    agents: &[WorkingAgent],
+) -> HashSet<u32> {
+    let place = |dir: &Path| worktree_root(dir).unwrap_or_else(|| dir.to_path_buf());
+    let panes: HashSet<&Owner> = agents
+        .iter()
+        .filter_map(|agent| owners.get(&agent.pane_pid))
+        .filter(|owner| matches!(owner, Owner::Pane { .. }))
+        .collect();
+    let places: HashSet<PathBuf> = agents.iter().map(|agent| place(&agent.workdir)).collect();
+    processes
+        .iter()
+        .filter(|p| {
+            owners.get(&p.pid).is_some_and(|o| panes.contains(o))
+                || p.cwd
+                    .as_deref()
+                    .is_some_and(|dir| places.contains(&place(dir)))
+        })
+        .map(|p| p.pid)
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -559,5 +608,33 @@ mod tests {
                 error: "exited with code 4".into(),
             }]
         );
+    }
+
+    #[test]
+    fn working_agent_uses_its_pane_and_its_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("wt");
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        std::fs::create_dir_all(worktree.join("web")).unwrap();
+        let mut in_worktree = in_unit(30, 1, "tmux-spawn-bb-1.scope");
+        in_worktree.cwd = Some(worktree.join("web"));
+        let mut elsewhere = in_unit(31, 1, "tmux-spawn-bb-1.scope");
+        elsewhere.cwd = Some(root.path().to_path_buf());
+        let processes = [
+            server(),
+            in_unit(20, SERVER, "tmux-spawn-aa-1.scope"),
+            in_unit(21, 1, "tmux-spawn-aa-1.scope"),
+            in_worktree,
+            elsewhere,
+        ];
+        let owners = resolve(&processes, &[], |_| None);
+        let agent = WorkingAgent {
+            pane_pid: 20,
+            workdir: worktree,
+        };
+
+        let used = used_by_agents(&processes, &owners, &[agent]);
+
+        assert_eq!(used, HashSet::from([20, 21, 30]));
     }
 }

@@ -1152,6 +1152,10 @@ pub struct Config {
     #[serde(default)]
     pub providers: crate::cleanup::provider::ProvidersConfig,
 
+    /// What `workmux cleanup auto` may close. Global config only.
+    #[serde(default)]
+    pub cleanup: crate::cleanup::CleanupConfig,
+
     /// Whether to use nerdfont icons (None = prompt user on first run)
     #[serde(default)]
     pub nerdfont: Option<bool>,
@@ -3474,6 +3478,12 @@ impl Config {
     /// a provider that is silently skipped cannot protect its processes.
     pub fn global_providers_config() -> anyhow::Result<crate::cleanup::provider::ProvidersConfig> {
         Self::load_global().map(|(c, _)| c.providers)
+    }
+
+    /// `cleanup` section of the global config. An invalid config is an error,
+    /// so that automatic closing never runs on guessed settings.
+    pub fn global_cleanup_config() -> anyhow::Result<crate::cleanup::CleanupConfig> {
+        Self::load_global().map(|(c, _)| c.cleanup)
     }
 
     /// `guard` section of the global config; defaults when absent or invalid.

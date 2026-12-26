@@ -16,6 +16,12 @@ pub fn processes() -> Result<Vec<Process>> {
     anyhow::bail!("workmux cleanup supports only Linux for now")
 }
 
+/// Start time of a running process.
+#[cfg(target_os = "linux")]
+pub fn started(pid: u32) -> Option<String> {
+    linux::started(pid)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::{HashMap, HashSet};
@@ -69,6 +75,11 @@ mod linux {
         Ok(found)
     }
 
+    pub fn started(pid: u32) -> Option<String> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        Some(parse_stat(&stat)?.started.to_string())
+    }
+
     fn read_details(dir: &Path, sockets: &Sockets, process: &mut Process) {
         process.args = fs::read(dir.join("cmdline"))
             .map(|bytes| split_nul(&bytes))
@@ -80,8 +91,11 @@ mod linux {
         process.tmux = fs::read(dir.join("environ"))
             .ok()
             .and_then(|bytes| parse_tmux_env(&split_nul(&bytes)));
-        process.cwd_deleted = fs::read_link(dir.join("cwd"))
-            .is_ok_and(|cwd| cwd.to_string_lossy().ends_with(" (deleted)"));
+        process.cwd = fs::read_link(dir.join("cwd")).ok();
+        process.cwd_deleted = process
+            .cwd
+            .as_ref()
+            .is_some_and(|cwd| cwd.to_string_lossy().ends_with(" (deleted)"));
 
         let mut ports = HashSet::new();
         for fd in fs::read_dir(dir.join("fd")).into_iter().flatten().flatten() {

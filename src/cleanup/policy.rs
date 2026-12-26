@@ -40,6 +40,9 @@ impl Kind {
 pub enum Verdict {
     /// Left behind: nothing can still be using it.
     Close,
+    /// A dev server nobody is connected to and no working agent uses. It counts
+    /// as left behind only after staying like this for a while.
+    Idle,
     /// Suspicious, but a person has to decide.
     Watch,
 }
@@ -63,10 +66,11 @@ pub struct Finding {
 }
 
 /// Processes left behind and older than `min_age_secs`, the ones to close
-/// first, then by memory.
+/// first, then by memory. `in_use` lists processes a working agent may need.
 pub fn findings(
     processes: &[Process],
     owners: &HashMap<u32, Owner>,
+    in_use: &HashSet<u32>,
     min_age_secs: u64,
 ) -> Vec<Finding> {
     let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
@@ -93,12 +97,20 @@ pub fn findings(
             orphan: is_orphan(process, &by_pid),
             cwd_deleted: process.cwd_deleted,
             connections,
+            in_use: tree.iter().any(|p| in_use.contains(&p.pid)),
         };
-        let Some((verdict, reason)) = judge(&facts) else {
+        let Some((mut verdict, mut reason)) = judge(&facts) else {
             continue;
         };
         if process.age_secs < min_age_secs {
             continue;
+        }
+        if tree[1..]
+            .iter()
+            .filter_map(|p| owners.get(&p.pid))
+            .any(|below| below != owner && is_needed(below))
+        {
+            (verdict, reason) = (Verdict::Watch, "something it started is still needed");
         }
         found.push(Finding {
             verdict,
@@ -126,12 +138,26 @@ pub fn findings(
     found
 }
 
-/// Demote everything that would be closed. Without an answer from every
+/// Someone vouches for the process, whatever happened to its parent.
+fn is_needed(owner: &Owner) -> bool {
+    matches!(
+        owner,
+        Owner::Service { .. }
+            | Owner::External {
+                state: ClaimState::Working | ClaimState::Idle,
+                ..
+            }
+    )
+}
+
+/// Demote everything that could be closed. Without an answer from every
 /// provider, a process in use may look like one that was left behind.
 pub fn hold(findings: &mut [Finding]) {
-    for finding in findings.iter_mut().filter(|f| f.verdict == Verdict::Close) {
+    for finding in findings.iter_mut().filter(|f| f.verdict != Verdict::Watch) {
+        if finding.verdict == Verdict::Close {
+            finding.reason = "looks left behind, but a provider did not answer";
+        }
         finding.verdict = Verdict::Watch;
-        finding.reason = "looks left behind, but a provider did not answer";
     }
 }
 
@@ -142,11 +168,17 @@ struct Facts<'a> {
     orphan: bool,
     cwd_deleted: bool,
     connections: usize,
+    in_use: bool,
 }
 
 /// `None` means the process looks fine.
 fn judge(facts: &Facts) -> Option<(Verdict, &'static str)> {
-    use Verdict::{Close, Watch};
+    use Verdict::{Close, Idle, Watch};
+    let idle_server = if facts.in_use {
+        (Watch, "no connections right now, but its agent is working")
+    } else {
+        (Idle, "no connections right now")
+    };
     let dependent = matches!(facts.kind, Kind::TestWorker | Kind::PipedBrowser);
     match facts.owner {
         // systemd starts, stops and restarts these.
@@ -168,15 +200,13 @@ fn judge(facts: &Facts) -> Option<(Verdict, &'static str)> {
         Owner::Pane { .. } if facts.kind == Kind::DevServer && facts.cwd_deleted => {
             Some((Close, "its directory was deleted"))
         }
-        Owner::Pane { .. } if facts.kind == Kind::DevServer => {
-            Some((Watch, "no connections right now"))
-        }
+        Owner::Pane { .. } if facts.kind == Kind::DevServer => Some(idle_server),
         Owner::Pane { .. } if facts.orphan => Some((Watch, "runs detached from its pane")),
         Owner::Pane { .. } => None,
         Owner::External { state, .. } => match state {
             ClaimState::Working => None,
             ClaimState::Idle if facts.kind == Kind::DevServer && facts.connections == 0 => {
-                Some((Watch, "no connections right now"))
+                Some(idle_server)
             }
             ClaimState::Idle => None,
             ClaimState::Unknown if facts.orphan => {
@@ -284,20 +314,40 @@ fn tree<'a>(root: &'a Process, children: &HashMap<u32, Vec<&'a Process>>) -> Vec
     tree
 }
 
-/// Keep only the topmost process of each tree that would be closed.
+/// Keep only the topmost process of each tree. One that can be closed stays
+/// visible below one that cannot.
 fn drop_nested(found: &mut Vec<Finding>) {
-    let nested = |verdict: Verdict| -> HashSet<u32> {
-        found
+    let nested: Vec<(Verdict, HashSet<u32>)> = found
+        .iter()
+        .map(|f| (f.verdict, f.pids[1..].iter().copied().collect()))
+        .collect();
+    found.retain(|f| {
+        !nested
             .iter()
-            .filter(|f| f.verdict <= verdict)
-            .flat_map(|f| f.pids[1..].iter().copied())
-            .collect()
-    };
-    let (below_close, below_any) = (nested(Verdict::Close), nested(Verdict::Watch));
-    found.retain(|f| match f.verdict {
-        Verdict::Close => !below_close.contains(&f.pid),
-        Verdict::Watch => !below_any.contains(&f.pid),
+            .any(|(verdict, below)| *verdict <= f.verdict && below.contains(&f.pid))
     });
+}
+
+#[cfg(test)]
+pub fn test_finding(verdict: Verdict, pid: u32) -> Finding {
+    Finding {
+        verdict,
+        reason: "its pane is closed",
+        kind: Kind::DevServer,
+        pid,
+        started: "1".into(),
+        name: "node".into(),
+        owner: Owner::Pane {
+            id: "aa".into(),
+            label: None,
+            open: false,
+        },
+        age_secs: 7200,
+        memory_bytes: 1536 * 1024 * 1024,
+        pids: vec![pid],
+        ports: vec![3000],
+        connections: 0,
+    }
 }
 
 #[cfg(test)]
@@ -331,7 +381,7 @@ mod tests {
     /// Findings when every process has the same `owner`.
     fn check(processes: &[Process], owner: Owner) -> Vec<Finding> {
         let owners = processes.iter().map(|p| (p.pid, owner.clone())).collect();
-        findings(processes, &owners, 600)
+        findings(processes, &owners, &HashSet::new(), 600)
     }
 
     fn verdicts(found: &[Finding]) -> Vec<(u32, Verdict)> {
@@ -449,7 +499,7 @@ mod tests {
         let mut server = process(20, 10, "next-server (v15)");
         assert_eq!(
             verdicts(&check(&[shell(10), server.clone()], pane(true))),
-            [(20, Verdict::Watch)]
+            [(20, Verdict::Idle)]
         );
         server.cwd_deleted = true;
         assert_eq!(
@@ -531,7 +581,7 @@ mod tests {
         let verdict = |state| verdicts(&check(&processes, external(state)));
 
         assert_eq!(verdict(ClaimState::Working), []);
-        assert_eq!(verdict(ClaimState::Idle), [(30, Verdict::Watch)]);
+        assert_eq!(verdict(ClaimState::Idle), [(30, Verdict::Idle)]);
         assert_eq!(
             verdict(ClaimState::Unknown),
             [20, 30, 40].map(|pid| (pid, Verdict::Watch))
@@ -550,6 +600,31 @@ mod tests {
     fn hold_leaves_nothing_to_close() {
         let mut found = check(&[process(20, 1, "node (vitest 1)")], pane(false));
         hold(&mut found);
+        assert_eq!(verdicts(&found), [(20, Verdict::Watch)]);
+    }
+
+    #[test]
+    fn server_of_a_working_agent_is_not_idle() {
+        let processes = [shell(10), process(20, 10, "next-server (v15)")];
+        let owners = HashMap::from([(10, pane(true)), (20, pane(true))]);
+        let found = findings(&processes, &owners, &HashSet::from([20]), 600);
+        assert_eq!(verdicts(&found), [(20, Verdict::Watch)]);
+    }
+
+    #[test]
+    fn needed_descendant_protects_the_whole_tree() {
+        let processes = [
+            process(20, 1, "node /r/.bin/vitest run"),
+            process(21, 20, "node job.js"),
+        ];
+        let job = Owner::External {
+            provider: "runner".into(),
+            id: "a".into(),
+            label: "Job".into(),
+            state: ClaimState::Working,
+        };
+        let owners = HashMap::from([(20, pane(false)), (21, job)]);
+        let found = findings(&processes, &owners, &HashSet::new(), 600);
         assert_eq!(verdicts(&found), [(20, Verdict::Watch)]);
     }
 }
