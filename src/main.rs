@@ -7,6 +7,7 @@ mod agent_staleness;
 mod audit;
 mod claude;
 mod claude_launch;
+mod cleanup;
 mod cli;
 mod cmd;
 mod collision;

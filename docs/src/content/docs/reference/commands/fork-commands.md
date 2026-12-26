@@ -18,6 +18,7 @@ their own pages: [hunk](/reference/commands/hunk/), [ports](/reference/commands/
 | `enforce`    | Block plain `git` commits and pushes on protected branches     |
 | `audit`      | See who ran which state-changing command                       |
 | `errors`     | See recent panics and failed commands                          |
+| `cleanup`    | See what agents left running and who uses the memory           |
 
 `guard`, `enforce` and safety profiles prevent mistakes. They are not a security
 boundary: anyone who can edit the config or the repository can get around them.
@@ -145,6 +146,30 @@ reads everyone's.
 
 Shows recent panics and failed commands from a local journal. Running it also clears the
 dashboard's indicator of unseen panics.
+
+## cleanup
+
+```bash
+workmux cleanup
+workmux cleanup --min-age 60
+workmux cleanup --json
+```
+
+Lists test runners, browsers and dev servers that outlived the agent that started them,
+then the memory used by each tmux pane, service and scope. It is a report: it never
+closes a process. Linux only for now.
+
+| Section        | What it contains                                                                                                                                     |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Left behind    | Tools whose pane is closed, test workers and piped browsers whose parent is gone, unused dev servers in a deleted directory                          |
+| Check yourself | Dev servers without connections, servers and browsers that something may still use, detached test runs, leftovers that did not come from a tmux pane |
+
+Processes younger than `--min-age` minutes (10 by default) and processes of systemd
+services are skipped. Other programs left by a closed pane are not listed, because they
+may be daemons started on purpose.
+
+"No connections" describes this moment only. A dev server that nobody has open in a
+browser right now is listed too.
 
 ## Safety profiles
 
