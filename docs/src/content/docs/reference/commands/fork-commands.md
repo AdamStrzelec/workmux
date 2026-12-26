@@ -18,7 +18,7 @@ their own pages: [hunk](/reference/commands/hunk/), [ports](/reference/commands/
 | `enforce`    | Block plain `git` commits and pushes on protected branches     |
 | `audit`      | See who ran which state-changing command                       |
 | `errors`     | See recent panics and failed commands                          |
-| `cleanup`    | See what agents left running and who uses the memory           |
+| `cleanup`    | See and close what agents left running, see who uses memory    |
 | `provider`   | Check programs that tell `cleanup` who owns a process          |
 
 `guard`, `enforce` and safety profiles prevent mistakes. They are not a security
@@ -26,7 +26,7 @@ boundary: anyone who can edit the config or the repository can get around them.
 
 ## Global config
 
-`guard`, `consult`, `providers` and `safety_profile` are read only from
+`guard`, `consult`, `cleanup`, `providers` and `safety_profile` are read only from
 `~/.config/workmux/config.yaml`, so a project cannot switch them off. Everything
 here is optional and off by default.
 
@@ -157,8 +157,8 @@ workmux cleanup --json
 ```
 
 Lists test runners, browsers and dev servers that outlived the agent that started them,
-then the memory used by each tmux pane, service and scope. It is a report: it never
-closes a process. Linux only for now.
+then the memory used by each tmux pane, service and scope. This command only reports.
+Linux only for now.
 
 | Section        | What it contains                                                                                                                                     |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -172,14 +172,51 @@ may be daemons started on purpose.
 "No connections" describes this moment only. A dev server that nobody has open in a
 browser right now is listed too.
 
+### Close processes
+
+```bash
+workmux cleanup close          # everything under "Left behind", after asking
+workmux cleanup close 4121     # one process from either section
+```
+
+Each process is checked again right before it is closed and skipped if anything changed.
+It gets 10 seconds to exit, then it is killed together with the processes it started.
+
+### Clean up automatically
+
+```bash
+workmux cleanup timer install
+workmux cleanup timer status
+workmux cleanup log
+workmux cleanup timer remove
+```
+
+A systemd user timer runs `workmux cleanup auto` every five minutes. By default it only
+logs what it would close. Without systemd, run the same command every five minutes in
+another way. The rules are in the global config:
+
+```yaml
+cleanup:
+  auto_close: false # default; true closes processes
+  grace_minutes: 10 # default; how long they must stay left behind
+  idle_server_minutes: 60 # unset by default
+```
+
+`idle_server_minutes` also covers dev servers in open panes: a server is closed after that
+many minutes without connections, unless an agent is working in its pane or worktree.
+Connections are checked once per run, so a short visit between two runs is not noticed.
+
+Time counts only while runs follow each other. After a pause of more than 15 minutes, for
+example when the machine slept, it starts from zero.
+
 workmux knows only tmux panes and systemd units. To add another tool that runs
 processes, connect an owner provider.
 
 ## Owner providers
 
 An owner provider is any program that tells `cleanup` which processes belong to a tool
-workmux does not know. It only describes them. workmux decides what they mean and
-nothing in this version closes a process.
+workmux does not know. It only describes them. workmux alone decides what they mean and
+what to close.
 
 ### Connect one
 

@@ -7,21 +7,57 @@
 //! - `provider` asks external programs about processes of other tools,
 //! - `policy` decides, without touching the system, what could be closed.
 //!
-//! Nothing here stops a process. `workmux cleanup` only reports.
+//! - `history` tells how long a finding has been there,
+//! - `close` ends the processes of a finding.
+//!
+//! `workmux cleanup` only reports. Processes are closed by `cleanup close` and,
+//! when the global config allows it, by `cleanup auto`.
 
 // Only Linux has a process reader so far; elsewhere the rest is unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+pub mod close;
+pub mod history;
 pub mod owners;
 pub mod policy;
 pub mod provider;
 pub mod system;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use provider::ClaimState;
+
+/// `cleanup` section of the global config. Affects only `workmux cleanup auto`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupConfig {
+    /// Close what was left behind. When off, it is only written to the log.
+    #[serde(default)]
+    pub auto_close: bool,
+    /// Minutes a process must stay left behind first. Default 10.
+    #[serde(default)]
+    pub grace_minutes: Option<u64>,
+    /// Also treat a dev server as left behind after this many minutes without
+    /// connections and without a working agent. Unset means never.
+    #[serde(default)]
+    pub idle_server_minutes: Option<u64>,
+}
+
+impl CleanupConfig {
+    /// Seconds a finding must have been seen for, or `None` to leave it alone.
+    pub fn wait_secs(&self, verdict: policy::Verdict) -> Option<u64> {
+        let minutes = match verdict {
+            policy::Verdict::Close => self.grace_minutes.unwrap_or(10),
+            policy::Verdict::Idle => self.idle_server_minutes?,
+            policy::Verdict::Watch => return None,
+        };
+        // At least two runs must agree.
+        Some(minutes.max(1).saturating_mul(60))
+    }
+}
 
 /// One process as read from the system.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,6 +79,7 @@ pub struct Process {
     /// systemd unit (`*.scope` or `*.service`) the process runs in.
     pub unit: Option<String>,
     pub tmux: Option<TmuxEnv>,
+    pub cwd: Option<PathBuf>,
     /// The working directory has been deleted.
     pub cwd_deleted: bool,
     pub listening: Vec<u16>,
@@ -164,5 +201,21 @@ mod tests {
         assert_eq!(usage[0].owner, service);
         assert_eq!((usage[0].memory_bytes, usage[0].processes), (55, 2));
         assert_eq!(usage[1].owner, Owner::Unknown);
+    }
+
+    #[test]
+    fn idle_servers_are_left_alone_unless_configured() {
+        use policy::Verdict::{Close, Idle, Watch};
+        let config = CleanupConfig::default();
+        assert_eq!(config.wait_secs(Close), Some(600));
+        assert_eq!(config.wait_secs(Idle), None);
+        let config = CleanupConfig {
+            auto_close: true,
+            grace_minutes: Some(0),
+            idle_server_minutes: Some(60),
+        };
+        assert_eq!(config.wait_secs(Close), Some(60));
+        assert_eq!(config.wait_secs(Idle), Some(3600));
+        assert_eq!(config.wait_secs(Watch), None);
     }
 }

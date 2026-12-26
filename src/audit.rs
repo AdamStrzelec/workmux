@@ -39,6 +39,9 @@ pub fn action_label(args: &[String]) -> Option<String> {
             let sub = positional.next()?.as_str();
             (!HUNK_READ_ONLY.contains(&sub)).then(|| format!("hunk {sub}"))
         }
+        "cleanup" => positional
+            .any(|arg| arg == "close")
+            .then(|| "cleanup close".to_string()),
         "consult" => Some("consult".to_string()),
         "enforce" => {
             let sub = positional.next()?.as_str();

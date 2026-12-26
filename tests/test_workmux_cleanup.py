@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -30,39 +31,88 @@ def is_running(pid: int) -> bool:
     return True
 
 
-def test_dev_server_is_left_behind_once_its_window_closes(
-    mux_server: TmuxEnvironment, workmux_exe_path: Path, tmp_path: Path
-):
-    env = mux_server
+@pytest.fixture
+def dev_server(mux_server: TmuxEnvironment, tmp_path: Path) -> Iterator[int]:
+    """PID of a detached stand-in for a dev server, started from window `web`."""
     pid_file = tmp_path / "server.pid"
     script = tmp_path / "server.sh"
     # `setsid` detaches the process, so closing the window does not end it.
     script.write_text(f"echo $$ > {pid_file}\nexec -a 'next-server (test)' sleep 120\n")
-    env.new_window("web", detached=True)
-    env.send_keys("web", f"setsid bash {script} &")
+    mux_server.new_window("web", detached=True)
+    mux_server.send_keys("web", f"setsid bash {script} &")
     assert poll_until_file_has_content(pid_file)
     pid = int(pid_file.read_text())
+    yield pid
+    if is_running(pid):
+        os.kill(pid, signal.SIGKILL)
 
-    try:
-        assert poll_until(
-            lambda: finding_for(env, workmux_exe_path, pid) is not None
-        ), "the running dev server is not reported"
-        finding = finding_for(env, workmux_exe_path, pid)
-        assert finding is not None
-        assert finding["verdict"] == "watch"
-        assert finding["owner"]["open"] is True
 
-        env.kill_window("web")
-        finding = finding_for(env, workmux_exe_path, pid)
-        assert finding is not None
-        assert finding["verdict"] == "close"
-        assert finding["owner"]["open"] is False
+def test_dev_server_is_left_behind_once_its_window_closes(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, dev_server: int
+):
+    env, exe, pid = mux_server, workmux_exe_path, dev_server
+    assert poll_until(lambda: finding_for(env, exe, pid) is not None)
+    finding = finding_for(env, exe, pid)
+    assert finding is not None
+    assert finding["verdict"] == "idle"
+    assert finding["owner"]["open"] is True
 
-        assert finding_for(env, workmux_exe_path, pid, min_age=10) is None
-        assert is_running(pid), "cleanup must only report"
-    finally:
-        if is_running(pid):
-            os.kill(pid, signal.SIGKILL)
+    env.kill_window("web")
+    finding = finding_for(env, exe, pid)
+    assert finding is not None
+    assert finding["verdict"] == "close"
+    assert finding["owner"]["open"] is False
+
+    assert finding_for(env, exe, pid, min_age=10) is None
+    assert is_running(pid), "the report must not close anything"
+
+
+def test_close_ends_only_the_named_process(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, dev_server: int
+):
+    # Always name the PID: without one, `close` would also end what other
+    # programs on this machine left behind.
+    env, exe, pid = mux_server, workmux_exe_path, dev_server
+    assert poll_until(lambda: finding_for(env, exe, pid) is not None)
+    env.kill_window("web")
+    close = [str(exe), "cleanup", "close", str(pid), "--min-age", "0"]
+
+    refused = env.run_command(close, check=False)
+    assert refused.returncode != 0, "it must not close without a question"
+    assert is_running(pid)
+
+    env.run_command([*close, "--yes"])
+    assert poll_until(lambda: not is_running(pid))
+    log = json.loads(env.run_command([str(exe), "cleanup", "log", "--json"]).stdout)
+    assert [(e["action"], e["pid"]) for e in log] == [("closed", pid)]
+
+
+def test_timer_run_reports_only_after_the_grace_period(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, dev_server: int
+):
+    env, exe, pid = mux_server, workmux_exe_path, dev_server
+    assert poll_until(lambda: finding_for(env, exe, pid) is not None)
+    env.kill_window("web")
+
+    def run() -> list[str]:
+        env.run_command([str(exe), "cleanup", "auto", "--min-age", "0"])
+        log = env.run_command([str(exe), "cleanup", "log", "--json", "--last", "999"])
+        return (
+            [e["action"] for e in json.loads(log.stdout) if e["pid"] == pid]
+            if log.stdout.startswith("[")
+            else []
+        )
+
+    assert run() == []
+    [history] = env.home_path.rglob("cleanup/history.json")
+    data = json.loads(history.read_text())
+    for entry in data["entries"].values():
+        entry["since"] -= 600
+    history.write_text(json.dumps(data))
+
+    assert run() == ["would_close"]
+    assert run() == ["would_close"], "it is logged once"
+    assert is_running(pid), "auto_close is off by default"
 
 
 def test_example_provider_follows_the_contract(
