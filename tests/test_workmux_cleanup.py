@@ -48,11 +48,13 @@ def test_dev_server_is_left_behind_once_its_window_closes(
             lambda: finding_for(env, workmux_exe_path, pid) is not None
         ), "the running dev server is not reported"
         finding = finding_for(env, workmux_exe_path, pid)
+        assert finding is not None
         assert finding["verdict"] == "watch"
         assert finding["owner"]["open"] is True
 
         env.kill_window("web")
         finding = finding_for(env, workmux_exe_path, pid)
+        assert finding is not None
         assert finding["verdict"] == "close"
         assert finding["owner"]["open"] is False
 
