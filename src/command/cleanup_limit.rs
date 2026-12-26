@@ -9,7 +9,8 @@ use super::cleanup::{Event, format_memory, log};
 use super::cleanup_timer::{UnitCommand, install_unit, remove_unit, systemctl, unit_dir};
 use crate::cleanup::close::close_tree;
 use crate::cleanup::limit::{self, Job, PaneRoot, Window};
-use crate::cleanup::{CleanupConfig, Process, owners, system};
+use crate::cleanup::owners::{self, LivePane};
+use crate::cleanup::{CleanupConfig, Process, system};
 use crate::config::Config;
 use crate::multiplexer::{create_backend, detect_backend};
 use crate::state::StateStore;
@@ -19,7 +20,9 @@ const SERVICE: &str = "workmux-limit.service";
 /// Memory grows until the job is gone, so it gets less time than a leftover.
 const TERM_WAIT: Duration = Duration::from_secs(3);
 
-fn scan() -> Result<(Vec<Process>, Vec<Window>)> {
+/// The windows and their memory. Only the ones that may be over `limit` are
+/// measured exactly, the others show an upper bound.
+fn scan(limit: u64) -> Result<(Vec<Process>, Vec<Window>)> {
     // Without agent states an agent might be taken for something to close.
     let agents: HashSet<u32> = StateStore::open_read_only()?
         .list_all_agents()
@@ -41,16 +44,31 @@ fn scan() -> Result<(Vec<Process>, Vec<Window>)> {
             })
         })
         .collect();
-    let processes = system::processes()?;
-    let (owners, _) = owners::find(&processes, &[]);
-    let windows = limit::windows(&processes, &owners, &panes, &agents);
+    let mut processes = system::processes_light()?;
+    let live: Vec<LivePane> = panes
+        .iter()
+        .map(|pane| LivePane {
+            pid: pane.pid,
+            label: pane.label.clone(),
+        })
+        .collect();
+    let owners = owners::find_in_panes(&processes, &live);
+    let windows = limit::measured_windows(
+        &mut processes,
+        &owners,
+        &panes,
+        &agents,
+        limit,
+        system::memory,
+    );
     Ok((processes, windows))
 }
 
 /// Show each window next to the limit.
 pub fn show(json: bool) -> Result<()> {
     let config = Config::global_cleanup_config()?;
-    let (_, windows) = scan()?;
+    // Everything is measured exactly to be shown.
+    let (_, windows) = scan(0)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&windows)?);
         return Ok(());
@@ -149,7 +167,7 @@ impl Watcher {
             return Ok(Duration::from_secs(10));
         };
         self.set_closing(config.window_limit_close);
-        let (processes, windows) = scan()?;
+        let (processes, windows) = scan(limit)?;
         let used = windows.first().map_or(0, |window| window.memory_bytes);
         if let Some((window, job)) = self.choose(&windows, limit) {
             self.act(&config, limit, window, job, &processes)?;
@@ -277,6 +295,7 @@ mod tests {
             id: id.into(),
             label: format!("main:{id}"),
             memory_bytes,
+            pids: vec![7],
             jobs: vec![Job {
                 pid: 7,
                 started: "1".into(),
