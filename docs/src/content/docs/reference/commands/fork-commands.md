@@ -245,6 +245,9 @@ Only windows of the default tmux server are
 watched. Config changes apply without a restart. After replacing the workmux program, run
 `workmux cleanup limit install` again.
 
+The sidebar can show the memory of each window next to this limit. See
+[Memory and dev servers](/guide/sidebar/#memory-and-dev-servers).
+
 The limit is not a cgroup limit on purpose. In our tests the kernel killed the agent
 together with the large process, because the agent asked for memory at that moment.
 

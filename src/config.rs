@@ -650,6 +650,11 @@ pub struct SidebarConfig {
     /// a single line instead of a full tile. Part of the grouped presentation,
     /// so it has no effect while grouping is off. Default: true.
     pub collapse_stale: Option<bool>,
+
+    /// What to show about memory and dev servers. Unset shows everything, an
+    /// empty list nothing. A choice made in the sidebar's menu wins. Global
+    /// configuration only.
+    pub info: Option<Vec<crate::command::sidebar::usage::InfoItem>>,
 }
 
 impl SidebarConfig {
@@ -3758,6 +3763,7 @@ impl Config {
                 .sidebar
                 .collapse_stale
                 .or(self.sidebar.collapse_stale),
+            info: self.sidebar.info.clone(),
         };
 
         // Sandbox config: per-field override with nested struct merging

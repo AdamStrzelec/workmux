@@ -23,13 +23,16 @@ pub fn processes() -> Result<Vec<Process>> {
 /// The bound is the resident size, which the kernel keeps as a counter. The
 /// proportional size that [`memory`] reports is never larger, but the kernel
 /// has to walk all page tables to find it.
+///
+/// Some kernels count the resident size only roughly. With `at_least_exact`
+/// the possible error is added, so that the result is never too low.
 #[cfg(target_os = "linux")]
-pub fn processes_light() -> Result<Vec<Process>> {
-    linux::processes_light()
+pub fn processes_light(at_least_exact: bool) -> Result<Vec<Process>> {
+    linux::processes_light(at_least_exact)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn processes_light() -> Result<Vec<Process>> {
+pub fn processes_light(_at_least_exact: bool) -> Result<Vec<Process>> {
     processes()
 }
 
@@ -42,6 +45,17 @@ pub fn memory(pid: u32) -> u64 {
 #[cfg(not(target_os = "linux"))]
 pub fn memory(_pid: u32) -> u64 {
     0
+}
+
+/// TCP ports that each of `pids` listens on.
+#[cfg(target_os = "linux")]
+pub fn listening_ports(pids: &[u32]) -> std::collections::HashMap<u32, Vec<u16>> {
+    linux::listening_ports(pids)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn listening_ports(_pids: &[u32]) -> std::collections::HashMap<u32, Vec<u16>> {
+    Default::default()
 }
 
 /// Start time of a running process.
@@ -66,8 +80,9 @@ mod linux {
         read_all(|dir, _, process| read_details(dir, &sockets, process))
     }
 
-    pub fn processes_light() -> Result<Vec<Process>> {
-        let counters = Counters::of_this_machine();
+    pub fn processes_light(at_least_exact: bool) -> Result<Vec<Process>> {
+        let mut counters = Counters::of_this_machine();
+        counters.exact |= !at_least_exact;
         read_all(|dir, threads, process| {
             read_owner(dir, process);
             process.memory_bytes = resident(dir, &counters, threads);
@@ -117,6 +132,18 @@ mod linux {
         Ok(found)
     }
 
+    pub fn listening_ports(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
+        let sockets = Sockets::read();
+        pids.iter()
+            .map(|pid| {
+                (
+                    *pid,
+                    listening(Path::new(&format!("/proc/{pid}")), &sockets),
+                )
+            })
+            .collect()
+    }
+
     pub fn started(pid: u32) -> Option<String> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         Some(parse_stat(&stat)?.started.to_string())
@@ -144,6 +171,16 @@ mod linux {
             .as_ref()
             .is_some_and(|cwd| cwd.to_string_lossy().ends_with(" (deleted)"));
 
+        process.listening = listening(dir, sockets);
+        process.connections = process
+            .listening
+            .iter()
+            .filter_map(|port| sockets.established.get(port))
+            .sum();
+    }
+
+    /// Ports a process listens on, lowest first.
+    fn listening(dir: &Path, sockets: &Sockets) -> Vec<u16> {
         let mut ports = HashSet::new();
         for fd in fs::read_dir(dir.join("fd")).into_iter().flatten().flatten() {
             if let Ok(target) = fs::read_link(fd.path())
@@ -153,12 +190,9 @@ mod linux {
                 ports.insert(*port);
             }
         }
-        process.connections = ports
-            .iter()
-            .filter_map(|port| sockets.established.get(port))
-            .sum();
-        process.listening = ports.into_iter().collect();
-        process.listening.sort_unstable();
+        let mut ports: Vec<u16> = ports.into_iter().collect();
+        ports.sort_unstable();
+        ports
     }
 
     fn ticks_per_second() -> u64 {
@@ -424,7 +458,7 @@ mod linux {
             // Written, so that the pages are resident.
             let data = std::hint::black_box(vec![1u8; 64 << 20]);
 
-            let light = processes_light().unwrap();
+            let light = processes_light(true).unwrap();
 
             let light = light.iter().find(|p| p.pid == me).unwrap();
             let full = memory(Path::new(&format!("/proc/{me}")));
@@ -499,6 +533,18 @@ mod linux {
             assert!(!me.args.is_empty());
             assert!(me.listening.contains(&number));
             assert!(me.age_secs < 24 * 3600, "age: {}", me.age_secs);
+        }
+
+        #[test]
+        fn reads_the_ports_of_chosen_processes() {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let number = port.local_addr().unwrap().port();
+            let me = std::process::id();
+
+            let ports = listening_ports(&[me, u32::MAX]);
+
+            assert!(ports[&me].contains(&number));
+            assert!(ports[&u32::MAX].is_empty());
         }
     }
 }

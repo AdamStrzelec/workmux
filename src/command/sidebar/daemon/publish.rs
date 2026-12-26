@@ -66,6 +66,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         collapse_stale: _,
         stale_threshold_secs: _,
         agents: _,
+        usage: _,
         config_version: _,
     } = left;
 
@@ -87,6 +88,7 @@ fn snapshots_equal(left: &SidebarSnapshot, right: &SidebarSnapshot) -> bool {
         && left.collapse_stale == right.collapse_stale
         && left.stale_threshold_secs == right.stale_threshold_secs
         && left.agents == right.agents
+        && left.usage == right.usage
         && left.config_version == right.config_version
 }
 
@@ -432,6 +434,7 @@ mod tests {
             interrupted_pane_ids: HashSet::new(),
             sleeping_pane_ids: HashSet::new(),
             agents: Vec::new(),
+            usage: Default::default(),
             config_version: 0,
         }
     }

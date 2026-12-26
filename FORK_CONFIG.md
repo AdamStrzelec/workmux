@@ -97,6 +97,8 @@ bind -n M-S-s run-shell -b "TMUX_PANE=#{pane_id} $HOME/.cargo/bin/workmux sideba
 - `TMUX_PANE=#{pane_id}` przekazuje panel, z którego wciśnięto skrót. Bez tego przy kilku sesjach workmux może wybrać inną.
 - Przełączanie agentów wymaga włączonego sidebara: to on publikuje ich listę w opcji `@workmux_sidebar_agents`.
 - Skróty z dokumentacji upstreamu mogą kolidować: `Ctrl+s` z zapisem tmux-resurrect, a `l` i `L` z ostatnim oknem i ostatnią sesją.
+- Sidebar pokazuje pamięć okna i serwery dev przy każdym agencie, a na dole pamięć całego konta. Klawisz `m` w sidebarze otwiera menu, w którym włączasz i wyłączasz każdą z tych informacji (spacja przełącza, `Esc` zamyka).
+- To samo można ustawić w globalnym `~/.config/workmux/config.yaml` kluczem `sidebar.info`; wybór z menu ma pierwszeństwo. `cleanup.max_dev_servers` to liczba serwerów dev, powyżej której sidebar ostrzega. Niczego przy tym nie zamyka.
 - W Neovimie klawisze obsługuje `smart-splits.nvim`, więc `Alt+h` na lewej krawędzi może wejść do sidebara, a `Alt+j`/`Alt+k` nie przełączą agentów.
 
 ---

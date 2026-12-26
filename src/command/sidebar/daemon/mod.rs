@@ -22,6 +22,7 @@ use super::store::PublishedViews;
 mod observe;
 mod publish;
 mod scheduler;
+mod usage;
 mod workers;
 
 use observe::{
@@ -165,7 +166,8 @@ pub fn run() -> Result<()> {
     let (git_cache, git_path_tx) =
         spawn_git_worker(term.clone(), publication_dirty.clone(), wake_tx.clone());
     let (pr_cache, check_cache, github_path_tx) =
-        spawn_github_worker(term.clone(), publication_dirty.clone(), wake_tx);
+        spawn_github_worker(term.clone(), publication_dirty.clone(), wake_tx.clone());
+    let usage_worker = usage::UsageWorker::spawn(term.clone(), publication_dirty.clone(), wake_tx);
 
     sidebar_store.record_daemon_pid()?;
 
@@ -418,6 +420,9 @@ pub fn run() -> Result<()> {
                     tmux_state.prefs.views_enabled(),
                 );
             }
+            let configured_info = config.lock().unwrap().sidebar.info.clone();
+            let info_items = super::usage::selected_items(configured_info.as_deref());
+            output.snapshot.usage = usage_worker.snapshot(info_items, server.client_count() > 0);
             sidebar_store.set_window_views(
                 &mut published_views,
                 tmux_state.window_pane_counts.keys(),

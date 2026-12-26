@@ -1,6 +1,6 @@
 //! `workmux cleanup limit`: keep each window below a memory limit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -10,7 +10,7 @@ use super::cleanup_timer::{UnitCommand, install_unit, remove_unit, systemctl, un
 use crate::cleanup::close::close_tree;
 use crate::cleanup::limit::{self, Job, PaneRoot, Window};
 use crate::cleanup::owners::{self, LivePane};
-use crate::cleanup::{CleanupConfig, Process, system};
+use crate::cleanup::{CleanupConfig, Owner, Process, system};
 use crate::config::Config;
 use crate::multiplexer::{create_backend, detect_backend};
 use crate::state::StateStore;
@@ -19,6 +19,47 @@ const SERVICE: &str = "workmux-limit.service";
 
 /// Memory grows until the job is gone, so it gets less time than a leftover.
 const TERM_WAIT: Duration = Duration::from_secs(3);
+
+/// How the reason of every log entry about the limit starts.
+const REASON: &str = "its window used";
+
+/// What a quick look at the system tells. Memory that processes share counts
+/// for each of them.
+pub(super) struct Look {
+    pub processes: Vec<Process>,
+    pub owners: HashMap<u32, Owner>,
+    pub panes: Vec<PaneRoot>,
+}
+
+/// See [`system::processes_light`] for `at_least_exact`.
+pub(super) fn look(at_least_exact: bool) -> Result<Look> {
+    let panes: Vec<PaneRoot> = create_backend(detect_backend())
+        .get_all_live_pane_info()
+        .unwrap_or_default()
+        .into_values()
+        .filter_map(|pane| {
+            Some(PaneRoot {
+                pid: pane.pid?,
+                window_id: pane.window_id?,
+                label: format!("{}:{}", pane.session?, pane.window?),
+            })
+        })
+        .collect();
+    let processes = system::processes_light(at_least_exact)?;
+    let live: Vec<LivePane> = panes
+        .iter()
+        .map(|pane| LivePane {
+            pid: pane.pid,
+            label: pane.label.clone(),
+        })
+        .collect();
+    let owners = owners::find_in_panes(&processes, &live);
+    Ok(Look {
+        processes,
+        owners,
+        panes,
+    })
+}
 
 /// The windows and their memory. Only the ones that may be over `limit` are
 /// measured exactly, the others show an upper bound.
@@ -32,36 +73,25 @@ fn scan(limit: u64) -> Result<(Vec<Process>, Vec<Window>)> {
         .filter(|owner| owner.is_alive())
         .map(|owner| owner.pid)
         .collect();
-    let panes: Vec<PaneRoot> = create_backend(detect_backend())
-        .get_all_live_pane_info()
-        .unwrap_or_default()
-        .into_values()
-        .filter_map(|pane| {
-            Some(PaneRoot {
-                pid: pane.pid?,
-                window_id: pane.window_id?,
-                label: format!("{}:{}", pane.session?, pane.window?),
-            })
-        })
-        .collect();
-    let mut processes = system::processes_light()?;
-    let live: Vec<LivePane> = panes
-        .iter()
-        .map(|pane| LivePane {
-            pid: pane.pid,
-            label: pane.label.clone(),
-        })
-        .collect();
-    let owners = owners::find_in_panes(&processes, &live);
+    let mut look = look(true)?;
     let windows = limit::measured_windows(
-        &mut processes,
-        &owners,
-        &panes,
+        &mut look.processes,
+        &look.owners,
+        &look.panes,
         &agents,
         limit,
         system::memory,
     );
-    Ok((processes, windows))
+    Ok((look.processes, windows))
+}
+
+/// Time of the last entry about the limit in the text of the cleanup log.
+pub(super) fn last_over(log: &str) -> Option<u64> {
+    log.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+        .find(|event| event.reason.starts_with(REASON))
+        .map(|event| event.ts)
 }
 
 /// Show each window next to the limit.
@@ -217,7 +247,7 @@ impl Watcher {
                 owner: window.label.clone(),
                 memory_bytes: job.memory_bytes,
                 reason: format!(
-                    "its window used {}, the limit is {}",
+                    "{REASON} {}, the limit is {}",
                     format_memory(window.memory_bytes),
                     format_memory(limit)
                 ),
@@ -341,6 +371,34 @@ mod tests {
         assert!(watcher.choose(&over, 100).is_none());
         watcher.set_closing(true);
         assert!(watcher.choose(&over, 100).is_some());
+    }
+
+    #[test]
+    fn finds_the_newest_log_entry_about_the_limit() {
+        let line = |ts: u64, reason: &str| {
+            let event = Event {
+                ts,
+                action: "would_close".into(),
+                kind: "npm run dev".into(),
+                pid: 7,
+                owner: "main:a".into(),
+                memory_bytes: 1,
+                reason: reason.into(),
+                error: None,
+            };
+            serde_json::to_string(&event).unwrap()
+        };
+        let over = format!("{REASON} 9.0 GB, the limit is 8.0 GB");
+        let log = [
+            line(10, &over),
+            line(20, &over),
+            line(30, "its pane is closed"),
+            "{\"ts\": 40, \"rea".to_string(),
+        ]
+        .join("\n");
+        assert_eq!(last_over(&log), Some(20));
+        assert_eq!(last_over(&line(30, "its pane is closed")), None);
+        assert_eq!(last_over(""), None);
     }
 
     #[test]
