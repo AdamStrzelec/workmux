@@ -3,6 +3,7 @@ pub mod args;
 pub mod audit;
 pub mod capture;
 pub mod changelog;
+pub mod cleanup;
 pub mod clipboard_read;
 pub mod close;
 pub mod collisions;

@@ -1,0 +1,156 @@
+//! Which processes agents left behind, and how much memory each owner uses.
+//!
+//! The parts only share the types in this file:
+//!
+//! - `system` reads the process table (Linux `/proc` for now),
+//! - `owners` says which multiplexer pane or service a process belongs to,
+//! - `policy` decides, without touching the system, what could be closed.
+//!
+//! Nothing here stops a process. `workmux cleanup` only reports.
+
+// Only Linux has a process reader so far; elsewhere the rest is unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+pub mod owners;
+pub mod policy;
+pub mod system;
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+/// One process as read from the system.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Process {
+    pub pid: u32,
+    /// Start time as reported by the OS. With `pid` it identifies the process
+    /// even after the PID is reused.
+    pub started: String,
+    pub parent: u32,
+    /// Short process name.
+    pub name: String,
+    pub args: Vec<String>,
+    /// Whether it runs as the current user. The fields below are read only for
+    /// those; other processes are listed so that parents can be looked up.
+    pub own: bool,
+    pub age_secs: u64,
+    /// Proportional memory, so that shared pages are not counted repeatedly.
+    pub memory_bytes: u64,
+    /// systemd unit (`*.scope` or `*.service`) the process runs in.
+    pub unit: Option<String>,
+    pub tmux: Option<TmuxEnv>,
+    /// The working directory has been deleted.
+    pub cwd_deleted: bool,
+    pub listening: Vec<u16>,
+    /// Established connections to the `listening` ports.
+    pub connections: usize,
+}
+
+/// `TMUX` and `TMUX_PANE` as inherited from the pane that started a process.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TmuxEnv {
+    pub socket: String,
+    pub server_pid: u32,
+    pub pane_id: String,
+}
+
+/// Who a process belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Owner {
+    /// Started from a multiplexer pane.
+    Pane {
+        id: String,
+        /// `session:window` for panes of the current multiplexer.
+        label: Option<String>,
+        open: bool,
+    },
+    /// Managed by a systemd service.
+    Service {
+        unit: String,
+    },
+    /// Runs in a scope that some other tool created.
+    Scope {
+        unit: String,
+    },
+    Unknown,
+}
+
+impl Owner {
+    pub fn describe(&self) -> String {
+        match self {
+            Owner::Pane {
+                label: Some(label), ..
+            } => label.clone(),
+            Owner::Pane { id, open: true, .. } => format!("pane {id}"),
+            Owner::Pane { id, .. } => format!("closed pane {id}"),
+            Owner::Service { unit } | Owner::Scope { unit } => unit.clone(),
+            Owner::Unknown => "unknown".to_string(),
+        }
+    }
+}
+
+/// Memory used by all processes of one owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub owner: Owner,
+    pub memory_bytes: u64,
+    pub processes: usize,
+}
+
+/// Memory per owner, largest first.
+pub fn usage(processes: &[Process], owners: &HashMap<u32, Owner>) -> Vec<Usage> {
+    let mut totals: HashMap<&Owner, (u64, usize)> = HashMap::new();
+    for process in processes.iter().filter(|p| p.own) {
+        let owner = owners.get(&process.pid).unwrap_or(&Owner::Unknown);
+        let total = totals.entry(owner).or_default();
+        total.0 += process.memory_bytes;
+        total.1 += 1;
+    }
+    let mut usage: Vec<Usage> = totals
+        .into_iter()
+        .map(|(owner, (memory_bytes, processes))| Usage {
+            owner: owner.clone(),
+            memory_bytes,
+            processes,
+        })
+        .collect();
+    usage.sort_by(|a, b| {
+        b.memory_bytes
+            .cmp(&a.memory_bytes)
+            .then_with(|| a.owner.describe().cmp(&b.owner.describe()))
+    });
+    usage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_sums_own_processes_per_owner() {
+        let process = |pid, memory_bytes, own| Process {
+            pid,
+            memory_bytes,
+            own,
+            ..Default::default()
+        };
+        let processes = [
+            process(1, 900, false),
+            process(2, 10, true),
+            process(3, 30, true),
+            process(4, 25, true),
+        ];
+        let service = Owner::Service {
+            unit: "a.service".into(),
+        };
+        let owners = HashMap::from([(3, service.clone()), (4, service.clone())]);
+
+        let usage = usage(&processes, &owners);
+
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0].owner, service);
+        assert_eq!((usage[0].memory_bytes, usage[0].processes), (55, 2));
+        assert_eq!(usage[1].owner, Owner::Unknown);
+    }
+}

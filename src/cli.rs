@@ -894,6 +894,17 @@ enum Commands {
         force: bool,
     },
 
+    /// Show tests, browsers and dev servers that agents left running
+    Cleanup {
+        /// Skip processes younger than this many minutes
+        #[arg(long, default_value = "10")]
+        min_age: u64,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Re-apply file operations (copy/symlink) to worktrees
     #[command(name = "sync-files")]
     SyncFiles {
@@ -1661,6 +1672,9 @@ pub fn run() -> Result<()> {
         }
         Commands::ReapAgents { hours, force } => {
             command::reap_agents::run(hours.saturating_mul(3600), force)
+        }
+        Commands::Cleanup { min_age, json } => {
+            command::cleanup::run(min_age.saturating_mul(60), json)
         }
         Commands::Exec { run_dir } => command::exec::run(&run_dir),
         Commands::SyncFiles { all } => command::sync_files::run(all),
