@@ -212,16 +212,16 @@ fn save_history(path: &Path, history: &History) -> Result<()> {
 
 /// One line of the cleanup log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Event {
-    ts: u64,
-    action: String,
-    kind: String,
-    pid: u32,
-    owner: String,
-    memory_bytes: u64,
-    reason: String,
+pub(super) struct Event {
+    pub ts: u64,
+    pub action: String,
+    pub kind: String,
+    pub pid: u32,
+    pub owner: String,
+    pub memory_bytes: u64,
+    pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
 impl Event {
@@ -238,7 +238,7 @@ impl Event {
         }
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let error = self
             .error
             .as_ref()
@@ -261,7 +261,7 @@ fn log_path() -> Result<PathBuf> {
     Ok(crate::xdg::state_dir()?.join("cleanup.log"))
 }
 
-fn log(event: &Event) -> Result<()> {
+pub(super) fn log(event: &Event) -> Result<()> {
     let path = log_path()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -293,7 +293,7 @@ pub fn show_log(last: usize, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
@@ -385,7 +385,7 @@ fn line(finding: &Finding) -> String {
     )
 }
 
-fn format_memory(bytes: u64) -> String {
+pub(super) fn format_memory(bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
     if bytes >= 1024 * MB {
         format!("{:.1} GB", bytes as f64 / (1024 * MB) as f64)

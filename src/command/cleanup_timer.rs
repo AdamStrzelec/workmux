@@ -25,7 +25,7 @@ WantedBy=timers.target
 /// Variables that decide which programs, config and state a run uses.
 const KEPT_VARIABLES: &[&str] = &["PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TMUX_TMPDIR"];
 
-fn unit_dir() -> Result<PathBuf> {
+pub(super) fn unit_dir() -> Result<PathBuf> {
     let config = crate::xdg::config_dir()?;
     Ok(config
         .parent()
@@ -35,27 +35,18 @@ fn unit_dir() -> Result<PathBuf> {
 
 pub fn install() -> Result<()> {
     let config = crate::config::Config::global_cleanup_config()?;
-    let exe = std::env::current_exe().context("cannot find the workmux program")?;
-    let variables: Vec<(&str, String)> = KEPT_VARIABLES
-        .iter()
-        .filter_map(|name| Some((*name, std::env::var(name).ok()?)))
-        .collect();
-    if systemctl(&["show-environment"]).is_err() {
-        bail!(
-            "the systemd user manager is not available. \
-             Run `workmux cleanup auto` every five minutes in another way, for example with cron."
-        );
-    }
-
-    let dir = unit_dir()?;
-    std::fs::create_dir_all(&dir)?;
-    for (name, text) in [
-        (SERVICE, service_unit(&exe, &variables)),
-        (TIMER, TIMER_UNIT.to_string()),
-    ] {
-        let path = dir.join(name);
-        std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
-    }
+    install_unit(
+        SERVICE,
+        &UnitCommand {
+            description: "Look for processes that agents left running",
+            service: "Type=oneshot\n",
+            arguments: "cleanup auto",
+            install: "",
+        },
+    )?;
+    let path = unit_dir()?.join(TIMER);
+    std::fs::write(&path, TIMER_UNIT)
+        .with_context(|| format!("cannot write {}", path.display()))?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", TIMER])?;
     systemctl(&["restart", TIMER])?;
@@ -70,21 +61,62 @@ pub fn install() -> Result<()> {
 }
 
 pub fn remove() -> Result<()> {
-    let dir = unit_dir()?;
-    if !dir.join(TIMER).exists() && !dir.join(SERVICE).exists() {
+    if remove_unit(&[TIMER, SERVICE], TIMER)? {
+        println!("The timer was removed.");
+    } else {
         println!("The timer is not installed.");
-        return Ok(());
     }
-    systemctl(&["disable", "--now", TIMER])?;
-    for name in [TIMER, SERVICE] {
+    Ok(())
+}
+
+/// The parts of a service file that differ between our services.
+pub(super) struct UnitCommand {
+    pub description: &'static str,
+    /// Extra lines of the `[Service]` section.
+    pub service: &'static str,
+    pub arguments: &'static str,
+    /// The `[Install]` section, if any.
+    pub install: &'static str,
+}
+
+/// Write a service that runs this program and make systemd read it.
+pub(super) fn install_unit(name: &str, command: &UnitCommand) -> Result<()> {
+    let exe = std::env::current_exe().context("cannot find the workmux program")?;
+    let variables: Vec<(&str, String)> = KEPT_VARIABLES
+        .iter()
+        .filter_map(|name| Some((*name, std::env::var(name).ok()?)))
+        .collect();
+    if systemctl(&["show-environment"]).is_err() {
+        bail!(
+            "the systemd user manager is not available. \
+             Run `workmux {}` in another way.",
+            command.arguments
+        );
+    }
+    let dir = unit_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    std::fs::write(&path, service_unit(&exe, &variables, command))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    systemctl(&["daemon-reload"])?;
+    Ok(())
+}
+
+/// Stop `enabled` and delete the files. `false` when there are none.
+pub(super) fn remove_unit(names: &[&str], enabled: &str) -> Result<bool> {
+    let dir = unit_dir()?;
+    if !names.iter().any(|name| dir.join(name).exists()) {
+        return Ok(false);
+    }
+    systemctl(&["disable", "--now", enabled])?;
+    for name in names {
         match std::fs::remove_file(dir.join(name)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
     }
     systemctl(&["daemon-reload"])?;
-    println!("The timer was removed.");
-    Ok(())
+    Ok(true)
 }
 
 pub fn status() -> Result<()> {
@@ -108,7 +140,7 @@ pub fn status() -> Result<()> {
     Ok(())
 }
 
-fn systemctl(args: &[&str]) -> Result<String> {
+pub(super) fn systemctl(args: &[&str]) -> Result<String> {
     let output = Command::new("systemctl")
         .arg("--user")
         .args(args)
@@ -124,7 +156,13 @@ fn systemctl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn service_unit(exe: &Path, variables: &[(&str, String)]) -> String {
+fn service_unit(exe: &Path, variables: &[(&str, String)], command: &UnitCommand) -> String {
+    let UnitCommand {
+        description,
+        service,
+        arguments,
+        install,
+    } = command;
     let environment: String = variables
         .iter()
         .map(|(name, value)| format!("Environment={}\n", quote(&format!("{name}={value}"))))
@@ -133,12 +171,13 @@ fn service_unit(exe: &Path, variables: &[(&str, String)]) -> String {
     let exe = quote(&exe.to_string_lossy()).replace('$', "$$");
     format!(
         "[Unit]\n\
-         Description=Look for processes that agents left running\n\
+         Description={description}\n\
          \n\
          [Service]\n\
-         Type=oneshot\n\
+         {service}\
          {environment}\
-         ExecStart={exe} cleanup auto\n"
+         ExecStart={exe} {arguments}\n\
+         {install}"
     )
 }
 
@@ -160,8 +199,16 @@ mod tests {
         let unit = service_unit(
             Path::new("/opt/a b/$work%mux"),
             &[("PATH", "/bin:/x\"y$z".to_string())],
+            &UnitCommand {
+                description: "Test",
+                service: "Type=oneshot\n",
+                arguments: "cleanup auto",
+                install: "\n[Install]\nWantedBy=default.target\n",
+            },
         );
         assert!(unit.contains("ExecStart=\"/opt/a b/$$work%%mux\" cleanup auto\n"));
+        assert!(unit.starts_with("[Unit]\nDescription=Test\n\n[Service]\nType=oneshot\n"));
+        assert!(unit.ends_with("auto\n\n[Install]\nWantedBy=default.target\n"));
         assert!(unit.contains("Environment=\"PATH=/bin:/x\\\"y$z\"\n"));
     }
 }

@@ -1,22 +1,50 @@
 //! Ends the processes of a finding.
 
+use std::time::Duration;
+
 use anyhow::Result;
 
 use super::Process;
 use super::policy::Finding;
+
+const TERM_WAIT: Duration = Duration::from_secs(10);
 
 /// Ask the finding's processes to exit and kill the ones that do not. Returns
 /// `false` when the main process was already gone.
 ///
 /// `processes` is the scan the finding comes from. A process whose start time
 /// no longer matches it is left alone.
-#[cfg(target_os = "linux")]
 pub fn close(finding: &Finding, processes: &[Process]) -> Result<bool> {
-    linux::close(finding, processes)
+    close_tree(
+        finding.pid,
+        &finding.started,
+        &finding.pids,
+        processes,
+        TERM_WAIT,
+    )
+}
+
+/// The same for the process `pid` and the ones in `pids`. They are killed when
+/// they still run after `term_wait`.
+#[cfg(target_os = "linux")]
+pub fn close_tree(
+    pid: u32,
+    started: &str,
+    pids: &[u32],
+    processes: &[Process],
+    term_wait: Duration,
+) -> Result<bool> {
+    linux::close_tree(pid, started, pids, processes, term_wait)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn close(_finding: &Finding, _processes: &[Process]) -> Result<bool> {
+pub fn close_tree(
+    _pid: u32,
+    _started: &str,
+    _pids: &[u32],
+    _processes: &[Process],
+    _term_wait: Duration,
+) -> Result<bool> {
     anyhow::bail!("workmux cleanup supports only Linux for now")
 }
 
@@ -27,10 +55,8 @@ mod linux {
 
     use anyhow::{Context, Result, bail};
 
-    use super::super::policy::Finding;
     use super::super::{Process, system};
 
-    const TERM_WAIT: Duration = Duration::from_secs(10);
     const KILL_WAIT: Duration = Duration::from_secs(3);
 
     /// A process that cannot turn into another one when its PID is reused.
@@ -39,12 +65,18 @@ mod linux {
         fd: OwnedFd,
     }
 
-    pub fn close(finding: &Finding, processes: &[Process]) -> Result<bool> {
-        let Some(main) = open(finding.pid, &finding.started)? else {
+    pub fn close_tree(
+        main_pid: u32,
+        started: &str,
+        pids: &[u32],
+        processes: &[Process],
+        term_wait: Duration,
+    ) -> Result<bool> {
+        let Some(main) = open(main_pid, started)? else {
             return Ok(false);
         };
         let mut handles = vec![main];
-        for pid in finding.pids.iter().filter(|pid| **pid != finding.pid) {
+        for pid in pids.iter().filter(|pid| **pid != main_pid) {
             if let Some(process) = processes.iter().find(|p| p.pid == *pid)
                 && let Some(handle) = open(*pid, &process.started)?
             {
@@ -52,7 +84,7 @@ mod linux {
             }
         }
 
-        for (signal, wait) in [(libc::SIGTERM, TERM_WAIT), (libc::SIGKILL, KILL_WAIT)] {
+        for (signal, wait) in [(libc::SIGTERM, term_wait), (libc::SIGKILL, KILL_WAIT)] {
             for handle in &handles {
                 send(handle, signal)?;
             }
@@ -130,7 +162,8 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        use super::super::super::policy::{Verdict, test_finding};
+        use super::super::super::policy::{Finding, Verdict, test_finding};
+        use super::super::close;
         use super::*;
         use std::process::{Child, Command, Stdio};
 

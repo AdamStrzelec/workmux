@@ -1695,6 +1695,12 @@ pub fn run() -> Result<()> {
                 }
                 Some(CleanupCommands::Auto) => command::cleanup::auto(min_age_secs),
                 Some(CleanupCommands::Log { last, json }) => command::cleanup::show_log(last, json),
+                Some(CleanupCommands::Limit { command, json }) => match command {
+                    None => command::cleanup_limit::show(json),
+                    Some(CleanupLimitCommands::Watch) => command::cleanup_limit::watch(),
+                    Some(CleanupLimitCommands::Install) => command::cleanup_limit::install(),
+                    Some(CleanupLimitCommands::Remove) => command::cleanup_limit::remove(),
+                },
                 Some(CleanupCommands::Timer { command }) => match command {
                     CleanupTimerCommands::Install => command::cleanup_timer::install(),
                     CleanupTimerCommands::Remove => command::cleanup_timer::remove(),
@@ -2125,6 +2131,25 @@ enum CleanupCommands {
         #[command(subcommand)]
         command: CleanupTimerCommands,
     },
+    /// Show how much memory each window uses and keep it below a limit
+    Limit {
+        #[command(subcommand)]
+        command: Option<CleanupLimitCommands>,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CleanupLimitCommands {
+    /// Watch the windows until stopped (what the installed service runs)
+    Watch,
+    /// Install or update the systemd user service that watches the windows
+    Install,
+    /// Stop the service and delete its file
+    Remove,
 }
 
 #[derive(Subcommand)]
