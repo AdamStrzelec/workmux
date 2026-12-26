@@ -22,7 +22,7 @@ TIMEOUT = 30
 
 # The agent below holds 300 MB, so its window shows at least 0.3G.
 WINDOW_MEMORY = re.compile(r"\b0\.[3-9]G\b")
-ACCOUNT_MEMORY = re.compile(r"RAM \d")
+ACCOUNT_MEMORY = re.compile(r"RAM\s+\d")
 
 
 @dataclass
