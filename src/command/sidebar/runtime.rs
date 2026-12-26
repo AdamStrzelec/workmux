@@ -341,6 +341,10 @@ fn process_event(
             *needs_render = true;
         }
         AppEvent::Input(Event::Mouse(_)) if app.pending_exit => {}
+        AppEvent::Input(Event::Mouse(mouse)) if app.info_menu.is_some() => {
+            super::usage_menu::handle_mouse(app, mouse);
+            *needs_render = true;
+        }
         AppEvent::Input(Event::Mouse(mouse)) => {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -398,6 +402,11 @@ fn handle_key_press(
         return;
     }
 
+    if app.info_menu.is_some() {
+        super::usage_menu::handle_key(app, code, modifiers);
+        return;
+    }
+
     match (code, modifiers) {
         // Esc is deliberately not an exit key: it is pressed too often by
         // accident and exiting tears the sidebar down in every window.
@@ -429,6 +438,7 @@ fn handle_key_press(
         (KeyCode::Char('t'), _) => app.toggle_grouping(),
         (KeyCode::Char('s'), _) => app.toggle_selected_group(),
         (KeyCode::Char('S'), _) => app.toggle_all_groups(),
+        (KeyCode::Char('m'), _) => app.info_menu = Some(Default::default()),
         (KeyCode::Char('?'), _) => {
             app.show_help = true;
             app.dismiss_hint();

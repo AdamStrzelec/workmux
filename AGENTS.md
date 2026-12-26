@@ -132,6 +132,8 @@ These are deliberate. Keep them when merging, even where upstream docs say other
   upstream's mapping to personal configs.
 - Sidebar: toggling it off affects only the current session, and missing sidebars
   are restored automatically.
+- Sidebar: shows memory and dev servers per agent and in a footer. `m` opens the
+  menu that switches each item on and off.
 - `workmux update` is disabled, and the update notice points here.
 - Extra commands: `hunk`, `ports`, `team`, `files`, `history`, `consult`, `handoff`,
   `snapshot`, `collisions`, `guard`, `audit`, `errors`, `enforce`, `cleanup`,

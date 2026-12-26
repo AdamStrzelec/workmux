@@ -24,6 +24,7 @@
 //! - `store` - where shared sidebar state lives on each host
 //! - `tmux` - entry points, hooks, layout reflow, and sidebar panes on tmux
 //! - `ui` - ratatui rendering (compact and tile layouts)
+//! - `usage`, `usage_ui`, `usage_menu` - memory and dev servers: data, drawing, choice
 //! - `zellij_panes` - sidebar placement on Zellij
 
 mod app;
@@ -44,6 +45,9 @@ mod store;
 mod template;
 mod tmux;
 mod ui;
+pub(crate) mod usage;
+mod usage_menu;
+mod usage_ui;
 mod view;
 mod zellij_panes;
 

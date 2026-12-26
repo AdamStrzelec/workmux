@@ -64,6 +64,12 @@ pub fn report(min_age_secs: u64, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// How many processes `workmux cleanup close` would close.
+pub(super) fn count_leftovers(min_age_secs: u64) -> Result<usize> {
+    let (_, report) = scan(min_age_secs)?;
+    Ok(choose(report.findings, &[])?.len())
+}
+
 /// Close what was left behind, or the listed findings of any kind.
 pub fn close_now(min_age_secs: u64, pids: &[u32], yes: bool) -> Result<()> {
     let (_, report) = scan(min_age_secs)?;
@@ -257,7 +263,7 @@ impl Event {
     }
 }
 
-fn log_path() -> Result<PathBuf> {
+pub(super) fn log_path() -> Result<PathBuf> {
     Ok(crate::xdg::state_dir()?.join("cleanup.log"))
 }
 
@@ -300,7 +306,7 @@ pub(super) fn now() -> u64 {
 }
 
 /// `YYYY-MM-DD HH:MM` in the local time zone.
-fn format_local(ts: u64) -> String {
+pub(crate) fn format_local(ts: u64) -> String {
     let Ok(time) = libc::time_t::try_from(ts) else {
         return ts.to_string();
     };

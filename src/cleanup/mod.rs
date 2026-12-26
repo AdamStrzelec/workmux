@@ -9,7 +9,8 @@
 //!
 //! - `history` tells how long a finding has been there,
 //! - `close` ends the processes of a finding,
-//! - `limit` sums the memory of each window and picks what to close.
+//! - `limit` sums the memory of each window and picks what to close,
+//! - `account` reads the memory of the whole account.
 //!
 //! `workmux cleanup` only reports. Processes are closed by `cleanup close` and,
 //! when the global config allows it, by `cleanup auto` and `cleanup limit watch`.
@@ -17,6 +18,7 @@
 // Only Linux has a process reader so far; elsewhere the rest is unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+pub mod account;
 pub mod close;
 pub mod history;
 pub mod limit;
@@ -55,6 +57,10 @@ pub struct CleanupConfig {
     /// only written to the log.
     #[serde(default)]
     pub window_limit_close: bool,
+    /// Dev servers the account may run at once. The sidebar shows it next to
+    /// their number; nothing is closed because of it.
+    #[serde(default)]
+    pub max_dev_servers: Option<u32>,
 }
 
 impl CleanupConfig {

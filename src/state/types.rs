@@ -247,6 +247,11 @@ pub struct GlobalSettings {
     #[serde(default)]
     pub sidebar_group_by: Option<String>,
 
+    /// What the sidebar shows about memory and dev servers. Unset means the
+    /// config decides.
+    #[serde(default)]
+    pub sidebar_info: Option<Vec<String>>,
+
     /// Version whose sidebar hint has been offered. A different version means
     /// the hint has not been shown for what is now installed.
     #[serde(default)]

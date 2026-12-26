@@ -31,6 +31,7 @@ def test_quiet_sidebar_hides_working_timer(
         "  git_status: false\n"
         "  dim_stale: false\n"
         "  layout: compact\n"
+        "  info: []\n"
         "  templates:\n"
         '    compact: "{status_icon} {status_label} timer={elapsed}"\n'
     )

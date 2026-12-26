@@ -74,10 +74,7 @@ pub fn findings(
     min_age_secs: u64,
 ) -> Vec<Finding> {
     let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
-    let mut children: HashMap<u32, Vec<&Process>> = HashMap::new();
-    for process in processes.iter().filter(|p| p.own) {
-        children.entry(process.parent).or_default().push(process);
-    }
+    let children = children(processes);
 
     let mut found: Vec<Finding> = Vec::new();
     for process in processes.iter().filter(|p| p.own) {
@@ -136,6 +133,84 @@ pub fn findings(
             .then(a.pid.cmp(&b.pid))
     });
     found
+}
+
+/// A running dev server with everything below it.
+#[derive(Debug)]
+pub struct DevServer<'a> {
+    /// Short name of the tool.
+    pub name: &'static str,
+    /// The topmost process comes first.
+    pub processes: Vec<&'a Process>,
+}
+
+impl DevServer<'_> {
+    /// The port people open, out of all the ports the server listens on.
+    pub fn port(&self, listening: &[u16]) -> Option<u16> {
+        self.processes
+            .iter()
+            .flat_map(|process| named_ports(&process.args))
+            .find(|port| listening.contains(port))
+            .or_else(|| listening.iter().min().copied())
+    }
+}
+
+/// Dev servers of the current user, each tree once.
+pub fn dev_servers<'a>(
+    processes: &'a [Process],
+    owners: &HashMap<u32, Owner>,
+) -> Vec<DevServer<'a>> {
+    let children = children(processes);
+    let mut servers: Vec<DevServer> = processes
+        .iter()
+        .filter(|p| p.own && classify(p) == Some(Kind::DevServer))
+        .map(|p| DevServer {
+            name: server_name(p),
+            processes: tree(p, &children),
+        })
+        .collect();
+    let nested: HashSet<u32> = servers
+        .iter()
+        .flat_map(|server| server.processes[1..].iter().map(|p| p.pid))
+        .collect();
+    servers.retain(|server| {
+        let root = server.processes[0];
+        // `next dev` runs `next-server` below itself. A service that starts
+        // with it runs `next start`, in production.
+        let production = matches!(owners.get(&root.pid), Some(Owner::Service { .. }))
+            && root
+                .args
+                .first()
+                .is_some_and(|arg| arg.starts_with("next-server"));
+        !nested.contains(&root.pid) && !production
+    });
+    servers
+}
+
+fn server_name(process: &Process) -> &'static str {
+    process
+        .args
+        .iter()
+        .find_map(|arg| match file_name(arg) {
+            "vite" | "vite.js" => Some("vite"),
+            "astro" | "astro.js" => Some("astro"),
+            _ => None,
+        })
+        // Either `next` or `next-server`.
+        .unwrap_or("next")
+}
+
+/// Ports given on the command line.
+fn named_ports(args: &[String]) -> impl Iterator<Item = u16> {
+    args.iter().enumerate().filter_map(move |(index, arg)| {
+        let value = match arg.as_str() {
+            "-p" | "--port" => args.get(index + 1)?.as_str(),
+            arg => ["--port=", "-p=", "-p", "PORT="]
+                .iter()
+                .find_map(|prefix| arg.strip_prefix(prefix))?,
+        };
+        value.parse::<u16>().ok()
+    })
 }
 
 /// Someone vouches for the process, whatever happened to its parent.
@@ -298,6 +373,15 @@ fn is_orphan(process: &Process, by_pid: &HashMap<u32, &Process>) -> bool {
             .is_none_or(|parent| parent.name == "systemd")
 }
 
+/// Own processes by the PID of their parent.
+fn children(processes: &[Process]) -> HashMap<u32, Vec<&Process>> {
+    let mut children: HashMap<u32, Vec<&Process>> = HashMap::new();
+    for process in processes.iter().filter(|p| p.own) {
+        children.entry(process.parent).or_default().push(process);
+    }
+    children
+}
+
 /// `root` followed by its descendants.
 fn tree<'a>(root: &'a Process, children: &HashMap<u32, Vec<&'a Process>>) -> Vec<&'a Process> {
     let mut tree = vec![root];
@@ -424,6 +508,69 @@ mod tests {
         );
         assert_eq!(kind("/usr/bin/firefox"), None);
         assert_eq!(classify(&Process::default()), None);
+    }
+
+    #[test]
+    fn a_dev_server_is_counted_once_per_tree() {
+        let mut foreign = process(50, 1, "next-server (v15)");
+        foreign.own = false;
+        let processes = [
+            process(20, 1, "npm exec next dev"),
+            process(21, 20, "sh -c next dev"),
+            process(22, 21, "node /r/node_modules/.bin/next dev"),
+            process(23, 22, "next-server (v15)"),
+            process(30, 1, "node /r/node_modules/vite/bin/vite.js"),
+            process(40, 1, "node /r/node_modules/.bin/astro dev"),
+            process(41, 1, "next-server (v15)"),
+            foreign,
+        ];
+        let found: Vec<_> = dev_servers(&processes, &HashMap::new())
+            .iter()
+            .map(|s| (s.processes[0].pid, s.name, s.processes.len()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (22, "next", 2),
+                (30, "vite", 1),
+                (40, "astro", 1),
+                (41, "next", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_production_service_is_no_dev_server() {
+        let processes = [
+            process(20, 1, "next-server (v15)"),
+            process(30, 1, "node /r/node_modules/.bin/next dev"),
+            process(31, 30, "next-server (v15)"),
+        ];
+        let service = || Owner::Service {
+            unit: "app.service".into(),
+        };
+        let owners = [20, 30, 31].map(|pid| (pid, service())).into();
+        let found: Vec<u32> = dev_servers(&processes, &owners)
+            .iter()
+            .map(|server| server.processes[0].pid)
+            .collect();
+        assert_eq!(found, [30]);
+    }
+
+    #[test]
+    fn prefers_the_port_from_the_command_line() {
+        let port = |args: &str, listening: &[u16]| {
+            let processes = [process(20, 1, args)];
+            dev_servers(&processes, &HashMap::new())[0].port(listening)
+        };
+        let listening = [3000, 4100, 9229];
+        for named in ["-p 4100", "-p4100", "--port 4100", "--port=4100"] {
+            assert_eq!(port(&format!("next dev {named}"), &listening), Some(4100));
+        }
+        assert_eq!(port("next dev -p 5000", &listening), Some(3000));
+        assert_eq!(port("next dev --port", &listening), Some(3000));
+        assert_eq!(port("vite", &[24678, 5173]), Some(5173));
+        assert_eq!(port("next dev -p 4100", &[]), None);
     }
 
     #[test]

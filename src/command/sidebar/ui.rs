@@ -23,6 +23,7 @@ use super::template::layout::{
 };
 use super::template::parser::Token;
 use super::template::row::{GroupStatusCount, HeaderContext};
+use super::{usage_menu, usage_ui};
 use crate::util::display_width;
 
 /// Compute pane suffixes like " (1)", " (2)" for agents sharing the same window.
@@ -50,7 +51,7 @@ fn compute_pane_suffixes(agents: &[AgentPane]) -> Vec<String> {
         .collect()
 }
 
-fn stale_color(palette: &ThemePalette, is_stale: bool, color: Color) -> Color {
+pub(super) fn stale_color(palette: &ThemePalette, is_stale: bool, color: Color) -> Color {
     if is_stale { palette.dimmed } else { color }
 }
 
@@ -478,6 +479,7 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     if app.position == crate::config::SidebarPosition::Top {
         render_horizontal_bar(f, app, area);
         render_help(f, app);
+        usage_menu::render(f, app);
         render_exit_confirmation(f, app);
         return;
     }
@@ -494,6 +496,7 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let inner = render_template_error(f, app, inner);
+    let inner = usage_ui::render_footer(f, app, inner);
 
     // A named view footer already includes the session filter.
     let footer = if let Some(options) = app.active_notice() {
@@ -525,6 +528,7 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
     }
 
     render_help(f, app);
+    usage_menu::render(f, app);
     render_exit_confirmation(f, app);
 }
 
@@ -555,6 +559,7 @@ fn help_entries(app: &SidebarApp) -> Vec<(&'static str, &'static str)> {
         ("f", "session filter"),
         ("V", "views on/off"),
         ("z", "sleep"),
+        ("m", "memory info"),
         ("q", "quit"),
     ]);
     entries
@@ -930,7 +935,7 @@ fn remove_blank_status_prefix(template: &[Token]) -> Vec<Token> {
     output
 }
 
-fn pad_spans_to_width(spans: &mut Vec<Span<'static>>, width: usize, bg: Option<Color>) {
+pub(super) fn pad_spans_to_width(spans: &mut Vec<Span<'static>>, width: usize, bg: Option<Color>) {
     let current = spans
         .iter()
         .map(|span| display_width(span.content.as_ref()))
@@ -1211,7 +1216,16 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         .map(|(row_idx, row)| match row {
             SidebarRow::Agent(idx) => {
                 let ctx = &contexts[*idx];
-                let mut spans = render_line_with_options(ctx, &template, width, &render_options);
+                let suffix = usage_ui::compact_suffix(app, &app.agents[*idx], width, ctx.is_stale)
+                    .unwrap_or_default();
+                let suffix_width: usize = suffix.iter().map(Span::width).sum();
+                let mut spans = render_line_with_options(
+                    ctx,
+                    &template,
+                    width.saturating_sub(suffix_width),
+                    &render_options,
+                );
+                spans.extend(suffix);
 
                 // Post-pass: apply selection background where the template has
                 // not already supplied an explicit user `bg=`.
@@ -1363,7 +1377,7 @@ fn tile_viewport(
 }
 
 /// Divider line closing a tile or a group header.
-fn tile_divider(app: &SidebarApp, width: usize) -> Line<'static> {
+pub(super) fn tile_divider(app: &SidebarApp, width: usize) -> Line<'static> {
     Line::from(Span::styled(
         "─".repeat(width),
         Style::default().fg(app.palette.border),
@@ -1601,6 +1615,19 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
                 }
 
                 lines.push(Line::from(line_spans));
+            }
+
+            if !collapsed
+                && let Some(body) = usage_ui::agent_line(app, agent, body_width, ctx.is_stale)
+            {
+                visible_lines += 1;
+                let mut spans = vec![Span::styled("▌ ", stripe_bg_style), Span::raw("   ")];
+                spans.extend(body);
+                spans.push(Span::raw(" "));
+                if ctx.is_selected {
+                    apply_selection_bg(&mut spans, app.palette.highlight_row_bg);
+                }
+                lines.push(Line::from(spans));
             }
 
             // If all lines were empty, render at least one blank line so the tile doesn't collapse

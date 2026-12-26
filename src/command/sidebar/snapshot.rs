@@ -76,6 +76,9 @@ pub struct SidebarSnapshot {
     #[serde(default = "default_stale_threshold_secs")]
     pub stale_threshold_secs: u64,
     pub agents: Vec<AgentPane>,
+    /// Memory and dev servers, measured by a daemon background worker.
+    #[serde(default = "super::usage::from_older_daemon")]
+    pub usage: super::usage::UsageSnapshot,
     /// Increments whenever the daemon reloads the merged config.
     /// Clients use this to trigger their own per-project config reload.
     #[serde(default)]
@@ -449,6 +452,7 @@ pub(crate) fn build_snapshot(input: SnapshotInputs) -> SidebarSnapshot {
         collapse_stale,
         stale_threshold_secs,
         agents,
+        usage: Default::default(),
         config_version: 0,
     }
 }

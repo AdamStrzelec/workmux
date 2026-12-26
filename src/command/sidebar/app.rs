@@ -303,6 +303,10 @@ pub struct SidebarApp {
     base_highlight_row_bg: ratatui::style::Color,
     /// Whether the key overlay is open.
     pub show_help: bool,
+    /// Memory and dev servers from the last snapshot.
+    pub usage: super::usage::UsageSnapshot,
+    /// The menu that chooses what to show of `usage`, while it is open.
+    pub info_menu: Option<super::usage_menu::InfoMenu>,
     /// Whether this sidebar still offers the grouping hint.
     pub hint_pending: bool,
     /// A message for the footer line, until it expires.
@@ -411,6 +415,8 @@ impl SidebarApp {
             )
             .highlight_row_bg,
             show_help: false,
+            usage: Default::default(),
+            info_menu: None,
             hint_pending: false,
             notice: None,
             quit_silent: false,
@@ -508,6 +514,8 @@ impl SidebarApp {
             focused: false,
             base_highlight_row_bg: palette.highlight_row_bg,
             show_help: false,
+            usage: Default::default(),
+            info_menu: None,
             hint_pending: claim_hint_for_this_version(),
             notice: None,
             quit_silent: false,
@@ -585,6 +593,7 @@ impl SidebarApp {
         self.check_statuses = snapshot.check_statuses;
         self.interrupted_pane_ids = snapshot.interrupted_pane_ids;
         self.sleeping_pane_ids = snapshot.sleeping_pane_ids;
+        self.usage = snapshot.usage;
 
         // Track whether the host window and its sidebar pane are active.
         self.host_window_active = if let Some(identity) = &self.host_identity {
@@ -874,7 +883,7 @@ impl SidebarApp {
             .map(|notice| notice.options)
     }
 
-    fn show_notice(&mut self, options: &'static [&'static str]) {
+    pub(super) fn show_notice(&mut self, options: &'static [&'static str]) {
         self.notice = Some(Notice {
             options,
             until: Instant::now() + NOTICE_DURATION,
@@ -2172,6 +2181,7 @@ mod tests {
                 selection_agent("%host-agent", "@host"),
                 selection_agent("%other-agent", "@other"),
             ],
+            usage: Default::default(),
             config_version: 0,
         }
     }
@@ -2411,6 +2421,7 @@ mod grouping_tests {
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
             agents,
+            usage: Default::default(),
             config_version: 0,
         }
     }

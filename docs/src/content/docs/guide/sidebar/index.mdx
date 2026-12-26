@@ -307,6 +307,71 @@ the list. tmux requires `set -g mouse on` in your `~/.tmux.conf`; Zellij and Rex
 need no additional mouse configuration. On Rex, jumping to another window needs
 Remote Control.
 
+## Memory and dev servers
+
+This section describes a feature of this fork. On Linux the left sidebar also
+shows how much memory each agent's window uses and which dev servers run
+in it. A footer sums up the whole account:
+
+```text
+▌    4.2/8G ↑ · next :3000 +1
+
+ RAM 10/30G · dev 1/2 · limit 8G (log)
+ over 04:31 · ⚠ 3 to clean up
+```
+
+Everything is on by default. Press `m` to open a menu with a checkbox for each
+item. Move with `j`/`k`, press `Space` to switch an item on or off and `Esc` to
+close the menu. `a` switches everything on, or off when everything is already on.
+A click on an item works too.
+
+| Name in the menu   | Config key       | Meaning                                                                                                                              |
+| ------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `window memory`    | `memory`         | Memory of everything in the agent's window                                                                                           |
+| `color near limit` | `limit_colors`   | From half of the limit on, the number is colored and the limit is shown: `4.2/8G`, even with `window memory` off                     |
+| `growth arrow`     | `trend`          | `↑` when the memory of the window has clearly grown in the last three minutes                                                        |
+| `dev server, port` | `dev_server`     | Dev server in the window and its port. `+1` means that there is one more                                                             |
+| `account memory`   | `account_memory` | Memory your account uses and may use. Without systemd: memory of the machine                                                         |
+| `dev server count` | `dev_servers`    | Number of dev servers on the account, and `cleanup.max_dev_servers` if it is set                                                     |
+| `memory limit`     | `limit`          | Limit per window, and whether a command above it is closed (`close`) or only written to the `log`                                    |
+| `last over limit`  | `last_over`      | When the limit watcher last logged a command in a window over the limit: the time for today, otherwise the date. Hidden after 7 days |
+| `to clean up`      | `leftovers`      | Number of processes that `workmux cleanup close` would close                                                                         |
+
+The menu saves your choice in `settings.json` in the state directory
+(`~/.local/state/workmux`), and it applies to every sidebar. Until you change
+something in the menu, the config decides. Both keys below are read only from the
+global `~/.config/workmux/config.yaml`:
+
+```yaml
+sidebar:
+  info: [memory, limit_colors, dev_server, account_memory] # empty list turns all off
+
+cleanup:
+  max_dev_servers: 2 # unset by default
+```
+
+The limit per window comes from `cleanup.window_limit_gb`. Without it,
+`color near limit` and `memory limit` show nothing. The footer shows the limit from
+the config. Commands are logged or closed, and `last over limit` appears, only while
+the limit watcher runs (`workmux cleanup limit install`). See
+[Limit the memory of a window](/reference/commands/fork-commands/#limit-the-memory-of-a-window).
+
+- The sidebar only shows numbers. It never closes anything, also not above
+  `max_dev_servers`.
+- The daemon measures about every 5 seconds, once for all sidebars. Processes to
+  clean up are counted once a minute. With all items off, nothing is measured.
+- Two agents in one window show the same number, because it belongs to the window.
+- 1G is 1024³ bytes. Memory that processes share can count more than once while a
+  window is below about half of the limit, or always when no limit is set. The number
+  can then be a bit too high.
+- In Zellij the memory and dev servers of a window are not known, so only the footer
+  is shown.
+- `!` in the footer means that the account uses at least 80% of its memory or has
+  more dev servers than `max_dev_servers`.
+- An item that is on but has nothing to report takes no space. The compact layout
+  shows only the memory, and only in a sidebar at least 32 columns wide. The top
+  bar shows none of this. In a low sidebar the footer makes room for the list.
+
 ## Keybindings
 
 These keys belong to the sidebar pane, so they work while it has focus. Move to
@@ -326,6 +391,7 @@ it the way you move to any multiplexer pane, or click it.
 | `s`     | Toggle the current fold   |
 | `S`     | Fold/unfold every group   |
 | `z`     | Toggle sleeping on agent  |
+| `m`     | Choose memory info        |
 | `?`     | Show these keys           |
 | `q`     | Open quit confirmation    |
 
