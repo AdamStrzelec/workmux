@@ -4,6 +4,7 @@
 //!
 //! - `system` reads the process table (Linux `/proc` for now),
 //! - `owners` says which multiplexer pane or service a process belongs to,
+//! - `provider` asks external programs about processes of other tools,
 //! - `policy` decides, without touching the system, what could be closed.
 //!
 //! Nothing here stops a process. `workmux cleanup` only reports.
@@ -13,11 +14,14 @@
 
 pub mod owners;
 pub mod policy;
+pub mod provider;
 pub mod system;
 
 use std::collections::HashMap;
 
 use serde::Serialize;
+
+use provider::ClaimState;
 
 /// One process as read from the system.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,6 +69,13 @@ pub enum Owner {
         label: Option<String>,
         open: bool,
     },
+    /// Recognised by an external provider.
+    External {
+        provider: String,
+        id: String,
+        label: String,
+        state: ClaimState,
+    },
     /// Managed by a systemd service.
     Service {
         unit: String,
@@ -84,6 +95,7 @@ impl Owner {
             } => label.clone(),
             Owner::Pane { id, open: true, .. } => format!("pane {id}"),
             Owner::Pane { id, .. } => format!("closed pane {id}"),
+            Owner::External { label, .. } => label.clone(),
             Owner::Service { unit } | Owner::Scope { unit } => unit.clone(),
             Owner::Unknown => "unknown".to_string(),
         }

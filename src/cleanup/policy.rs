@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::provider::ClaimState;
 use super::{Owner, Process};
 
 /// What kind of tool a process is. Anything else is never reported: a closed
@@ -125,6 +126,15 @@ pub fn findings(
     found
 }
 
+/// Demote everything that would be closed. Without an answer from every
+/// provider, a process in use may look like one that was left behind.
+pub fn hold(findings: &mut [Finding]) {
+    for finding in findings.iter_mut().filter(|f| f.verdict == Verdict::Close) {
+        finding.verdict = Verdict::Watch;
+        finding.reason = "looks left behind, but a provider did not answer";
+    }
+}
+
 struct Facts<'a> {
     kind: Kind,
     owner: &'a Owner,
@@ -163,6 +173,25 @@ fn judge(facts: &Facts) -> Option<(Verdict, &'static str)> {
         }
         Owner::Pane { .. } if facts.orphan => Some((Watch, "runs detached from its pane")),
         Owner::Pane { .. } => None,
+        Owner::External { state, .. } => match state {
+            ClaimState::Working => None,
+            ClaimState::Idle if facts.kind == Kind::DevServer && facts.connections == 0 => {
+                Some((Watch, "no connections right now"))
+            }
+            ClaimState::Idle => None,
+            ClaimState::Unknown if facts.orphan => {
+                Some((Watch, "detached, and its owner cannot tell if it is needed"))
+            }
+            ClaimState::Unknown => None,
+            ClaimState::Finished if facts.kind == Kind::DevServer && facts.connections > 0 => {
+                Some((Watch, "its owner is done, but it still has connections"))
+            }
+            ClaimState::Finished if facts.kind == Kind::Browser => Some((
+                Watch,
+                "its owner is done, but anything may use its debugging port",
+            )),
+            ClaimState::Finished => Some((Close, "its owner is done")),
+        },
         // Other tools may still be tracking these.
         Owner::Scope { .. } | Owner::Unknown if facts.orphan => {
             Some((Watch, "detached, and its owner is not known"))
@@ -484,5 +513,43 @@ mod tests {
             verdicts(&check(&processes, pane(false))),
             [(21, Verdict::Close), (20, Verdict::Watch)]
         );
+    }
+
+    #[test]
+    fn external_state_decides() {
+        let external = |state| Owner::External {
+            provider: "runner".into(),
+            id: "a".into(),
+            label: "Job".into(),
+            state,
+        };
+        let worker = process(20, 1, "node (vitest 1)");
+        let server = process(30, 1, "next-server (v15)");
+        let mut used = process(40, 1, "next-server (v15)");
+        used.connections = 1;
+        let processes = [worker, server, used];
+        let verdict = |state| verdicts(&check(&processes, external(state)));
+
+        assert_eq!(verdict(ClaimState::Working), []);
+        assert_eq!(verdict(ClaimState::Idle), [(30, Verdict::Watch)]);
+        assert_eq!(
+            verdict(ClaimState::Unknown),
+            [20, 30, 40].map(|pid| (pid, Verdict::Watch))
+        );
+        assert_eq!(
+            verdict(ClaimState::Finished),
+            [
+                (20, Verdict::Close),
+                (30, Verdict::Close),
+                (40, Verdict::Watch)
+            ]
+        );
+    }
+
+    #[test]
+    fn hold_leaves_nothing_to_close() {
+        let mut found = check(&[process(20, 1, "node (vitest 1)")], pane(false));
+        hold(&mut found);
+        assert_eq!(verdicts(&found), [(20, Verdict::Watch)]);
     }
 }

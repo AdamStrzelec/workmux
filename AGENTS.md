@@ -134,8 +134,9 @@ These are deliberate. Keep them when merging, even where upstream docs say other
   are restored automatically.
 - `workmux update` is disabled, and the update notice points here.
 - Extra commands: `hunk`, `ports`, `team`, `files`, `history`, `consult`, `handoff`,
-  `snapshot`, `collisions`, `guard`, `audit`, `errors`, `enforce`, `cleanup`.
-  See `docs/src/content/docs/reference/commands/fork-commands.md`.
+  `snapshot`, `collisions`, `guard`, `audit`, `errors`, `enforce`, `cleanup`,
+  `provider`. See
+  `docs/src/content/docs/reference/commands/fork-commands.md`.
 
 `FORK_CONFIG.md` (in Polish) describes the tmux, Kitty and agent hook setup that goes
 with the fork but lives outside this repository.

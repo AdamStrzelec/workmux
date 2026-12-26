@@ -19,13 +19,14 @@ their own pages: [hunk](/reference/commands/hunk/), [ports](/reference/commands/
 | `audit`      | See who ran which state-changing command                       |
 | `errors`     | See recent panics and failed commands                          |
 | `cleanup`    | See what agents left running and who uses the memory           |
+| `provider`   | Check programs that tell `cleanup` who owns a process          |
 
 `guard`, `enforce` and safety profiles prevent mistakes. They are not a security
 boundary: anyone who can edit the config or the repository can get around them.
 
 ## Global config
 
-`guard`, `consult` and `safety_profile` are read only from
+`guard`, `consult`, `providers` and `safety_profile` are read only from
 `~/.config/workmux/config.yaml`, so a project cannot switch them off. Everything
 here is optional and off by default.
 
@@ -170,6 +171,107 @@ may be daemons started on purpose.
 
 "No connections" describes this moment only. A dev server that nobody has open in a
 browser right now is listed too.
+
+workmux knows only tmux panes and systemd units. To add another tool that runs
+processes, connect an owner provider.
+
+## Owner providers
+
+An owner provider is any program that tells `cleanup` which processes belong to a tool
+workmux does not know. It only describes them. workmux decides what they mean and
+nothing in this version closes a process.
+
+### Connect one
+
+1. Copy [`examples/owner-provider.py`](https://github.com/AdamStrzelec/workmux/blob/adam/examples/owner-provider.py)
+   and change how it recognises processes. Any language works.
+2. Check it: `workmux provider check --command /path/to/your-provider`
+3. Add it to `~/.config/workmux/config.yaml`:
+
+```yaml
+providers:
+  owners:
+    - name: myrunner
+      command: /path/to/your-provider # run with `sh -c`
+      timeout_secs: 5 # default
+```
+
+`workmux provider list` shows what is configured and `workmux provider check myrunner`
+tests it again. A project's `.workmux.yaml` cannot add providers.
+
+### Input
+
+One JSON document on standard input:
+
+```json
+{
+  "protocol": 1,
+  "verb": "list",
+  "processes": [
+    {
+      "pid": 4121,
+      "started": "88123",
+      "parent": 1,
+      "name": "node",
+      "unit": "myrunner-42.scope"
+    }
+  ]
+}
+```
+
+| Field      | Meaning                                                                                            |
+| ---------- | -------------------------------------------------------------------------------------------------- |
+| `protocol` | Version of this format. Fail unless it is `1`                                                      |
+| `verb`     | Fail unless it is `list`                                                                           |
+| `pid`      | Process ID. Only processes of the current user are sent                                            |
+| `started`  | Start time in clock ticks since boot (field 22 of `/proc/<pid>/stat`). It tells a reused PID apart |
+| `parent`   | Parent process ID                                                                                  |
+| `name`     | Short process name. Arguments are not sent, because they may contain secrets                       |
+| `unit`     | systemd scope or service, or `null`                                                                |
+
+### Output
+
+One JSON document on standard output:
+
+```json
+{
+  "protocol": 1,
+  "owners": [
+    {
+      "id": "42",
+      "label": "Nightly tests",
+      "state": "finished",
+      "pids": [4121]
+    }
+  ]
+}
+```
+
+| Field   | Meaning                                                                                   |
+| ------- | ----------------------------------------------------------------------------------------- |
+| `id`    | Unique within the reply                                                                   |
+| `label` | Name shown to people                                                                      |
+| `state` | See below                                                                                 |
+| `pids`  | PIDs from the request, each under one owner. Their descendants are included automatically |
+
+| State      | Say it when                                | Effect in `cleanup`                             |
+| ---------- | ------------------------------------------ | ----------------------------------------------- |
+| `working`  | The process is needed                      | Not listed                                      |
+| `idle`     | The owner is there but does nothing        | Only dev servers without connections are listed |
+| `unknown`  | It is yours, but you cannot tell           | Listed under "Check yourself" when detached     |
+| `finished` | The owner is done and nothing waits for it | Listed under "Left behind"                      |
+
+Leave out processes that are not yours. When you cannot answer, exit with a non-zero code
+and explain it on standard error.
+
+### What workmux does with it
+
+- If any provider fails, times out or breaks this format, nothing counts as left behind.
+  Otherwise its working processes could look abandoned.
+- A provider cannot mark a process of an open pane or of a systemd service as finished.
+- If two providers claim the same process, the most protective state wins.
+- A debugging browser, or a dev server with connections, stays under "Check yourself" even
+  when it is `finished`.
 
 ## Safety profiles
 
