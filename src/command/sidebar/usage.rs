@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::usage::ScopedWindow;
+
 /// One piece of information that can be switched on and off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,11 +32,13 @@ pub enum InfoItem {
     LastOver,
     /// Processes that `workmux cleanup` would close.
     Leftovers,
+    /// Used part of the Claude plan limits and the time until they reset.
+    ClaudeUsage,
 }
 
 impl InfoItem {
     /// Every item in the order of the menu: agents first, then the footer.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Memory,
         Self::LimitColors,
         Self::Trend,
@@ -44,6 +48,7 @@ impl InfoItem {
         Self::Limit,
         Self::LastOver,
         Self::Leftovers,
+        Self::ClaudeUsage,
     ];
 
     /// The name used in the config and in settings.json.
@@ -58,6 +63,7 @@ impl InfoItem {
             Self::Limit => "limit",
             Self::LastOver => "last_over",
             Self::Leftovers => "leftovers",
+            Self::ClaudeUsage => "claude_usage",
         }
     }
 
@@ -132,6 +138,8 @@ pub struct UsageSnapshot {
     /// Unix time of the last entry about the limit in the cleanup log.
     pub last_over: Option<u64>,
     pub limit: Option<WindowLimit>,
+    /// One entry for each limit the plan has, with the label to show.
+    pub claude: Vec<ScopedWindow>,
 }
 
 impl UsageSnapshot {

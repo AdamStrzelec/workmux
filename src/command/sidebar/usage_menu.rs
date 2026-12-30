@@ -195,6 +195,7 @@ fn label(item: InfoItem) -> &'static str {
         InfoItem::Limit => "memory limit",
         InfoItem::LastOver => "last over limit",
         InfoItem::Leftovers => "to clean up",
+        InfoItem::ClaudeUsage => "Claude usage",
     }
 }
 
@@ -423,7 +424,7 @@ mod tests {
     #[test]
     fn a_tall_sidebar_shows_the_whole_menu() {
         assert_eq!(
-            screen(&app_with_menu(1), 38, 20),
+            screen(&app_with_menu(1), 38, 22),
             [
                 "",
                 "",
@@ -440,9 +441,11 @@ mod tests {
                 "     │  [x] memory limit        │",
                 "     │  [x] last over limit     │",
                 "     │  [x] to clean up         │",
+                "     │  [x] Claude usage        │",
                 "     │                          │",
                 "     │ space toggle · esc close │",
                 "     ╰──────────────────────────╯",
+                "",
                 "",
                 "",
             ]
@@ -452,7 +455,7 @@ mod tests {
     #[test]
     fn a_narrow_sidebar_shortens_the_hint_and_keeps_the_labels() {
         assert_eq!(
-            screen(&app_with_menu(1), 25, 14),
+            screen(&app_with_menu(1), 25, 15),
             [
                 "╭───────────────────────╮",
                 "│ Each agent            │",
@@ -466,6 +469,7 @@ mod tests {
                 "│  [x] memory limit     │",
                 "│  [x] last over limit  │",
                 "│  [x] to clean up      │",
+                "│  [x] Claude usage     │",
                 "│ space toggle · esc    │",
                 "╰───────────────────────╯",
             ]
@@ -482,7 +486,7 @@ mod tests {
                 "     │  [x] dev server, port    │",
                 "     │> [x] account memory      │",
                 "     │  [ ] dev server count    │",
-                "     ╰───────────────────── 5/9 ╯",
+                "     ╰──────────────────── 5/10 ╯",
             ]
         );
         assert_eq!(
@@ -493,13 +497,13 @@ mod tests {
 
     #[test]
     fn headings_go_before_the_hint() {
-        assert_eq!(menu_lines(14, 0).len(), 14);
-        assert_eq!(menu_lines(13, 0).len(), 12);
-        let bare = menu_lines(11, 0);
-        assert_eq!(bare.len(), 10);
+        assert_eq!(menu_lines(15, 0).len(), 15);
+        assert_eq!(menu_lines(14, 0).len(), 13);
+        let bare = menu_lines(12, 0);
+        assert_eq!(bare.len(), 11);
         assert_eq!(bare[0], MenuLine::Item(0));
-        assert_eq!(bare[9], MenuLine::Hint);
-        assert_eq!(menu_lines(9, 0).last(), Some(&MenuLine::Item(8)));
+        assert_eq!(bare[10], MenuLine::Hint);
+        assert_eq!(menu_lines(10, 0).last(), Some(&MenuLine::Item(9)));
     }
 
     #[test]
@@ -517,7 +521,7 @@ mod tests {
     #[test]
     fn the_cursor_row_has_a_background_across_its_width() {
         let app = app_with_menu(1);
-        let buffer = draw(&app, 25, 14);
+        let buffer = draw(&app, 25, 15);
         for x in 1..24 {
             assert_eq!(buffer[(x, 3)].bg, app.palette.highlight_row_bg);
             assert_ne!(buffer[(x, 4)].bg, app.palette.highlight_row_bg);
@@ -619,7 +623,7 @@ mod tests {
     #[test]
     fn clicks_toggle_items_and_close_outside() {
         let mut app = app_with_menu(1);
-        draw(&app, 38, 20);
+        draw(&app, 38, 22);
         let current = app.usage.items.clone();
 
         assert_eq!(

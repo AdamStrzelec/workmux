@@ -13,6 +13,10 @@ use super::usage::{DevServer, InfoItem, WindowUsage};
 use crate::command::cleanup::format_local;
 use crate::multiplexer::AgentPane;
 use crate::ui::theme::ThemePalette;
+use crate::usage::ScopedWindow;
+use crate::usage::format::{
+    Level, elapsed_percent, format_duration, level, marker_cell, until_reset,
+};
 use crate::util::{display_width, truncate_with_ellipsis};
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -171,6 +175,24 @@ pub(super) fn render_footer(f: &mut Frame, app: &SidebarApp, area: Rect) -> Rect
             break;
         }
     }
+    // The limits of the plan go last, so that they stay when rows run out.
+    let claude = |bars| {
+        claude_lines(
+            &app.usage.claude,
+            now_secs() as i64,
+            width,
+            bars,
+            &app.palette,
+        )
+    };
+    let mut plan = claude(Bars::Spaced);
+    for bars in [Bars::Tight, Bars::Hidden] {
+        if lines.len() + plan.len() <= room {
+            break;
+        }
+        plan = claude(bars);
+    }
+    lines.append(&mut plan);
     // The bottom rows matter most.
     lines.drain(..lines.len().saturating_sub(room));
     if lines.is_empty() {
@@ -337,6 +359,86 @@ enum Bars {
     Spaced,
     Tight,
     Hidden,
+}
+
+/// Each limit of the Claude plan: how much is used and how long until it
+/// resets, above a bar with a marker at the share of the window that has passed.
+fn claude_lines(
+    windows: &[ScopedWindow],
+    now: i64,
+    width: usize,
+    bars: Bars,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    // One blank column at each edge.
+    let inner = width.saturating_sub(2);
+    if inner == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for ScopedWindow { label, window } in windows {
+        let Some(percent) = window.used_percent else {
+            continue;
+        };
+        let color = match level(percent) {
+            Level::Ok => palette.success,
+            Level::Warn => palette.warning,
+            Level::Critical => palette.danger,
+        };
+        let left = until_reset(window, now)
+            .map(|left| format!(" · {}", format_duration(left)))
+            .unwrap_or_default();
+        let value = truncate_with_ellipsis(&format!("{percent}%{left}"), inner);
+        let room = inner.saturating_sub(display_width(&value) + 1);
+        let label = truncate_with_ellipsis(label, room);
+        let gap = inner.saturating_sub(display_width(&label) + display_width(&value));
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(label, Style::default().fg(palette.dimmed)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(value, Style::default().fg(color)),
+        ]));
+        if bars == Bars::Hidden {
+            continue;
+        }
+        let mut spans = bar(
+            THICK,
+            f64::from(percent) / 100.0,
+            inner,
+            Style::default().fg(color),
+            palette,
+        );
+        if let Some(elapsed) = elapsed_percent(window, now) {
+            spans = with_marker(spans, marker_cell(elapsed, inner), palette);
+        }
+        spans.insert(0, Span::raw(" "));
+        lines.push(Line::from(spans));
+        if bars == Bars::Spaced {
+            lines.push(Line::default());
+        }
+    }
+    lines
+}
+
+/// `bar` with the column `at` replaced by the time marker.
+fn with_marker(bar: Vec<Span<'static>>, at: usize, palette: &ThemePalette) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for span in bar {
+        let columns: Vec<char> = span.content.chars().collect();
+        let end = start + columns.len();
+        if (start..end).contains(&at) {
+            let split = at - start;
+            let part = |chars: &[char]| Span::styled(chars.iter().collect::<String>(), span.style);
+            spans.push(part(&columns[..split]));
+            spans.push(Span::styled("┃", Style::default().fg(palette.text)));
+            spans.push(part(&columns[split + 1..]));
+        } else {
+            spans.push(span);
+        }
+        start = end;
+    }
+    spans
 }
 
 /// Two cells side by side when all of them fit, else one below the other.
@@ -1013,6 +1115,36 @@ mod tests {
                     })
                     .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn claude_limits_show_use_passed_time_and_time_left() {
+        let palette = app(&[]).palette;
+        let windows = [ScopedWindow {
+            label: "5h".to_string(),
+            window: crate::usage::Window {
+                used_percent: Some(50),
+                window_minutes: Some(300),
+                resets_at_unix: Some(1000 + 75 * 60),
+            },
+        }];
+        let rows = |width, bars| {
+            claude_lines(&windows, 1000, width, bars, &palette)
+                .iter()
+                .map(|line| {
+                    assert!(line.width() <= width, "{line:?}");
+                    text(&line.spans)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(22, Bars::Tight),
+            [" 5h       50% · 1h15m", " ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆┃▆▆▆▆"]
+        );
+        assert_eq!(rows(22, Bars::Hidden).len(), 1);
+        for width in 0..30 {
+            rows(width, Bars::Spaced);
         }
     }
 }

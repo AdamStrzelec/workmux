@@ -15,6 +15,7 @@ use crate::cleanup::{CleanupConfig, account, policy, system};
 use crate::command::cleanup::{count_leftovers, log_path, now as unix_now};
 use crate::command::cleanup_limit::{self, Look};
 use crate::config::Config;
+use crate::usage::{ScopedWindow, Snapshot, cache, claude};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 /// How long an exact measurement of a window is used. Making one takes the
@@ -22,6 +23,7 @@ const INTERVAL: Duration = Duration::from_secs(5);
 const EXACT_INTERVAL: Duration = Duration::from_secs(15);
 const CONFIG_INTERVAL: Duration = Duration::from_secs(30);
 const LEFTOVERS_INTERVAL: Duration = Duration::from_secs(60);
+const CLAUDE_INTERVAL: Duration = Duration::from_secs(60);
 /// The default of `workmux cleanup --min-age`.
 const LEFTOVERS_MIN_AGE_SECS: u64 = 10 * 60;
 /// Older log entries about the limit are not shown.
@@ -145,6 +147,11 @@ fn filtered(usage: &UsageSnapshot, items: Vec<InfoItem>) -> UsageSnapshot {
         limit: usage
             .limit
             .filter(|_| on(InfoItem::Limit) || on(InfoItem::LimitColors)),
+        claude: if on(InfoItem::ClaudeUsage) {
+            usage.claude.clone()
+        } else {
+            Vec::new()
+        },
         items,
     }
 }
@@ -165,6 +172,7 @@ struct Collector {
     history: HashMap<String, History>,
     log: Log,
     leftovers: Leftovers,
+    claude: ClaudeUsage,
 }
 
 impl Collector {
@@ -205,6 +213,9 @@ impl Collector {
         }
         if on(&[InfoItem::Leftovers]) {
             usage.leftovers = self.leftovers.count(now);
+        }
+        if on(&[InfoItem::ClaudeUsage]) {
+            usage.claude = self.claude.windows(now);
         }
         filtered(&usage, items)
     }
@@ -393,6 +404,58 @@ impl Log {
     }
 }
 
+/// Claude plan limits, asked for in a thread of its own because the request
+/// goes over the network. The cache is shared with the dashboard and the CLI.
+#[derive(Default)]
+struct ClaudeUsage {
+    snapshot: Option<Snapshot>,
+    started: Option<Instant>,
+    fetch: Option<JoinHandle<Option<Snapshot>>>,
+}
+
+impl ClaudeUsage {
+    /// The limits of the last request that finished.
+    fn windows(&mut self, now: Instant) -> Vec<ScopedWindow> {
+        if let Some(fetch) = self.fetch.take_if(|fetch| fetch.is_finished()) {
+            self.snapshot = fetch.join().ok().flatten();
+        }
+        let due = self
+            .started
+            .is_none_or(|started| now.duration_since(started) >= CLAUDE_INTERVAL);
+        if due && self.fetch.is_none() {
+            self.started = Some(now);
+            self.fetch = thread::Builder::new()
+                .spawn(|| cache::get_or_refresh(false, claude::probe).ok())
+                .ok();
+        }
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| claude_windows(snapshot, unix_now() as i64))
+            .unwrap_or_default()
+    }
+}
+
+/// The limits of the plan, which differ between plans. A window that has reset
+/// since it was observed says nothing anymore and is left out.
+fn claude_windows(snapshot: &Snapshot, now: i64) -> Vec<ScopedWindow> {
+    let plan = [("5h", &snapshot.session), ("7d", &snapshot.weekly)]
+        .into_iter()
+        .filter_map(|(label, window)| {
+            Some(ScopedWindow {
+                label: label.to_string(),
+                window: window.clone()?,
+            })
+        });
+    let scoped = snapshot.scoped.iter().map(|scoped| ScopedWindow {
+        label: format!("7d {}", scoped.label),
+        window: scoped.window.clone(),
+    });
+    plan.chain(scoped)
+        .filter(|entry| entry.window.used_percent.is_some())
+        .filter(|entry| entry.window.resets_at_unix.is_none_or(|at| at > now))
+        .collect()
+}
+
 /// Counts leftovers in a thread of its own, because the scan asks external
 /// providers and may have to wait for them.
 #[derive(Default)]
@@ -517,6 +580,7 @@ mod tests {
                 bytes: 8 * GB,
                 closes: false,
             }),
+            claude: Vec::new(),
         }
     }
 
@@ -687,5 +751,35 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
         assert_eq!(log.last_over(&path, 100), None);
+    }
+
+    #[test]
+    fn claude_windows_follow_the_plan() {
+        let window = |used, resets| crate::usage::Window {
+            used_percent: used,
+            window_minutes: Some(300),
+            resets_at_unix: resets,
+        };
+        let mut snapshot = Snapshot {
+            session: None,
+            weekly: Some(window(Some(62), Some(200))),
+            scoped: vec![ScopedWindow {
+                label: "Fable".to_string(),
+                window: window(Some(74), None),
+            }],
+            observed_at_unix: 0,
+        };
+        let labels = |snapshot: &Snapshot, now| {
+            claude_windows(snapshot, now)
+                .into_iter()
+                .map(|entry| entry.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&snapshot, 100), ["7d", "7d Fable"]);
+        assert_eq!(labels(&snapshot, 200), ["7d Fable"]);
+        snapshot.session = Some(window(Some(5), Some(300)));
+        assert_eq!(labels(&snapshot, 100), ["5h", "7d", "7d Fable"]);
+        snapshot.session = Some(window(None, None));
+        assert_eq!(labels(&snapshot, 100), ["7d", "7d Fable"]);
     }
 }

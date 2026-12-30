@@ -12,7 +12,7 @@ pub mod notify;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Window {
     pub used_percent: Option<u8>,
     pub window_minutes: Option<u32>,
@@ -21,7 +21,7 @@ pub struct Window {
 
 /// A window metering a scoped part of the plan (e.g. a per-model weekly cap).
 /// `label` is the provider's own name for the scope and is rendered verbatim.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScopedWindow {
     pub label: String,
     pub window: Window,

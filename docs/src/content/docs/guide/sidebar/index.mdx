@@ -347,6 +347,7 @@ A click on an item works too.
 | `memory limit`     | `limit`          | Limit per window, and whether a command above it is closed (`close`) or only written to the `log`                                                                          |
 | `last over limit`  | `last_over`      | When the limit watcher last logged a command in a window over the limit: the time for today, otherwise the date. Hidden after 7 days                                       |
 | `to clean up`      | `leftovers`      | Number of processes that `workmux cleanup close` would close                                                                                                               |
+| `Claude usage`     | `claude_usage`   | Claude plan limits: percent used, time to reset, and a bar with `┃` at the time passed                                                                                     |
 
 The menu saves your choice in `settings.json` in the state directory
 (`~/.local/state/workmux`), and it applies to every sidebar. Until you change
